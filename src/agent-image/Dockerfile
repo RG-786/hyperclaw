@@ -2,14 +2,14 @@ FROM python:3.12-slim
 
 LABEL maintainer="HyperClaw" \
       description="NanoClaw isolated agent container — JARVIS Mode" \
-      version="4.0"
+      version="7.0"
 
 ARG ENABLE_VOICE=false
 ARG ENABLE_TRADING=false
 
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
-      sqlite3 curl ca-certificates && \
+      sqlite3 curl ca-certificates openssh-client && \
     if [ "$ENABLE_VOICE" = "true" ]; then \
       apt-get install -y --no-install-recommends alsa-utils ffmpeg; \
     fi && \
@@ -45,6 +45,13 @@ ENV PYTHONUNBUFFERED=1 \
     HC_PAPER_CAPITAL="100000" \
     HC_MAX_POSITION_PCT="5" \
     HC_DAILY_LOSS_CAP="5000" \
-    HC_CONFIDENCE_MIN="0.7"
+    HC_CONFIDENCE_MIN="0.7" \
+    HC_MCP_SERVERS="" \
+    HC_MCP_CONFIG="" \
+    HC_SSH_HOSTS="" \
+    HC_SSH_KEY="" \
+    HC_TUI="auto" \
+    HC_RECORD_TRAJECTORIES="off" \
+    HC_TRAJECTORY_DIR=""
 
 ENTRYPOINT ["python", "-u", "/workspace/agent_runner.py"]

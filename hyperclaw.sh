@@ -755,14 +755,14 @@ FROM python:3.12-slim
 
 LABEL maintainer="HyperClaw" \
       description="NanoClaw isolated agent container — JARVIS Mode" \
-      version="4.0"
+      version="7.0"
 
 ARG ENABLE_VOICE=false
 ARG ENABLE_TRADING=false
 
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
-      sqlite3 curl ca-certificates && \
+      sqlite3 curl ca-certificates openssh-client && \
     if [ "$ENABLE_VOICE" = "true" ]; then \
       apt-get install -y --no-install-recommends alsa-utils ffmpeg; \
     fi && \
@@ -798,32 +798,38 @@ ENV PYTHONUNBUFFERED=1 \
     HC_PAPER_CAPITAL="100000" \
     HC_MAX_POSITION_PCT="5" \
     HC_DAILY_LOSS_CAP="5000" \
-    HC_CONFIDENCE_MIN="0.7"
+    HC_CONFIDENCE_MIN="0.7" \
+    HC_MCP_SERVERS="" \
+    HC_MCP_CONFIG="" \
+    HC_SSH_HOSTS="" \
+    HC_SSH_KEY="" \
+    HC_TUI="auto" \
+    HC_RECORD_TRAJECTORIES="off" \
+    HC_TRAJECTORY_DIR=""
 
 ENTRYPOINT ["python", "-u", "/workspace/agent_runner.py"]
-
 DOCKERFILE
 
   cat > "${IMG_DIR}/agent_runner.py" <<'PYTHON'
 #!/usr/bin/env python3
 """
-HyperClaw Autonomous Agent — JARVIS Mode v4
+HyperClaw Autonomous Agent — JARVIS Mode v7
 Multi-provider, auto-detecting, self-improving, voice-enabled, runs-anywhere.
 
 Features:
-  - Voice I/O: speak commands in any language, agent responds in same language
-    (Tamil, Malayalam, Telugu, Kannada, Hindi, English + 90 more via Whisper + edge-tts)
-  - Multi-provider fallback (Ollama → free APIs → paid APIs → offline)
+  - MCP (Model Context Protocol) support — connect to any MCP server (stdio/SSE)
+  - Full Terminal UI with ANSI colors, panels, spinner, and status bar
+  - SSH remote backends — execute on remote hosts, upload/download files
+  - Research/Training trajectory recorder — export to OpenAI/ShareGPT fine-tune formats
+  - Voice I/O: 99+ languages via Whisper + edge-tts (11 Indian language neural voices)
+  - Indian market trading engine with TA, confidence scoring, paper/live trading
+  - Provider-distributed swarm (parallel, consensus, pipeline, map-reduce)
+  - Multi-provider fallback (Ollama → llama.cpp → vLLM → free APIs → paid APIs → offline)
   - System auto-detection (RAM/CPU/GPU/OS → auto-picks model)
-  - Self-improving skills (learns tools from experience)
-  - FTS5 full-text conversation search
-  - Command approval gate (blocks dangerous commands)
-  - Scheduled tasks (full cron expression support)
-  - Context compression (summarizes long histories)
-  - 21 built-in tools
-  - Rule engine offline fallback
+  - Self-improving skills, FTS5 search, command approval gate, cron scheduler
+  - 50+ tools, rule engine offline fallback, context compression
 
-Voice deps (optional): pip install faster-whisper edge-tts
+Optional deps: pip install faster-whisper edge-tts yfinance
 Core: zero external dependencies — pure Python stdlib.
 """
 import os
@@ -839,6 +845,7 @@ import platform
 import subprocess
 import traceback
 import contextlib
+import threading
 import urllib.request
 import urllib.parse
 from datetime import datetime
@@ -906,6 +913,21 @@ HC_LLAMACPP_MODEL  = os.environ.get("HC_LLAMACPP_MODEL", "")   # optional model 
 # vLLM server endpoint
 HC_VLLM_URL        = os.environ.get("HC_VLLM_URL", "")         # e.g. http://localhost:8000
 HC_VLLM_MODEL      = os.environ.get("HC_VLLM_MODEL", "")       # e.g. meta-llama/Llama-3.1-8B-Instruct
+
+# MCP (Model Context Protocol) servers
+HC_MCP_SERVERS   = os.environ.get("HC_MCP_SERVERS", "")     # name|command|arg1|arg2,... (comma-sep)
+HC_MCP_CONFIG    = os.environ.get("HC_MCP_CONFIG", "")       # path to mcp_servers.json
+
+# SSH remote backends
+HC_SSH_HOSTS     = os.environ.get("HC_SSH_HOSTS", "")        # name:user@host:port,... (comma-sep)
+HC_SSH_KEY       = os.environ.get("HC_SSH_KEY", "")           # default SSH private key path
+
+# Terminal UI
+HC_TUI           = os.environ.get("HC_TUI", "auto")          # auto, on, off
+
+# Research/Training trajectory recording
+HC_RECORD        = os.environ.get("HC_RECORD_TRAJECTORIES", "off")  # on, off
+HC_TRAJ_DIR      = os.environ.get("HC_TRAJECTORY_DIR", "")          # output directory
 
 running = True
 
@@ -2203,6 +2225,604 @@ Synthesize the best answer. If they agree, confirm the consensus. If they disagr
         return f"Workers: {min(len(providers), self.max_workers)}/{self.max_workers} | Providers: {', '.join(names[:8])}"
 
 
+# ═══ MCP CLIENT (Model Context Protocol) ═════════════════════════════════════
+
+class MCPClient:
+    """Model Context Protocol client. Connects to MCP servers via stdio or SSE."""
+
+    def __init__(self):
+        self._servers = {}
+        self._tools = {}
+        self._id_counter = 0
+
+    def _next_id(self):
+        self._id_counter += 1
+        return self._id_counter
+
+    def connect_stdio(self, name, command, args=None, env=None):
+        cmd = [command] + (args or [])
+        proc_env = dict(os.environ)
+        if env:
+            proc_env.update(env)
+        try:
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=proc_env, text=False,
+                bufsize=0,
+            )
+            self._servers[name] = {"process": proc, "tools": {}, "type": "stdio"}
+            resp = self._rpc(name, "initialize", {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "HyperClaw", "version": "7.0"},
+            })
+            if resp:
+                self._notify(name, "notifications/initialized", {})
+                tools_resp = self._rpc(name, "tools/list", {})
+                if tools_resp and "tools" in tools_resp:
+                    for tool in tools_resp["tools"]:
+                        tname = f"mcp_{name}_{tool['name']}"
+                        self._servers[name]["tools"][tool["name"]] = tool
+                        self._tools[tname] = (name, tool["name"], tool.get("description", ""))
+                return True
+        except Exception as e:
+            print(f"[MCP] Failed to connect to {name}: {e}", flush=True)
+        return False
+
+    def connect_sse(self, name, url):
+        self._servers[name] = {"url": url.rstrip("/"), "tools": {}, "type": "sse"}
+        try:
+            resp = self._sse_post(name, "tools/list", {})
+            if resp and "tools" in resp:
+                for tool in resp["tools"]:
+                    tname = f"mcp_{name}_{tool['name']}"
+                    self._servers[name]["tools"][tool["name"]] = tool
+                    self._tools[tname] = (name, tool["name"], tool.get("description", ""))
+            return True
+        except Exception as e:
+            print(f"[MCP] SSE connect failed for {name}: {e}", flush=True)
+        return False
+
+    def _rpc(self, server_name, method, params):
+        srv = self._servers.get(server_name)
+        if not srv or srv["type"] != "stdio":
+            return None
+        proc = srv["process"]
+        msg_id = self._next_id()
+        payload = json.dumps({"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params})
+        try:
+            proc.stdin.write((payload + "\n").encode())
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            if line:
+                resp = json.loads(line.decode())
+                if "error" in resp:
+                    print(f"[MCP] {server_name}/{method} error: {resp['error']}", flush=True)
+                    return None
+                return resp.get("result")
+        except Exception as e:
+            print(f"[MCP] RPC error ({server_name}/{method}): {e}", flush=True)
+        return None
+
+    def _notify(self, server_name, method, params):
+        srv = self._servers.get(server_name)
+        if not srv or srv["type"] != "stdio":
+            return
+        msg = json.dumps({"jsonrpc": "2.0", "method": method, "params": params})
+        try:
+            srv["process"].stdin.write((msg + "\n").encode())
+            srv["process"].stdin.flush()
+        except Exception:
+            pass
+
+    def _sse_post(self, server_name, method, params):
+        srv = self._servers.get(server_name)
+        if not srv or srv["type"] != "sse":
+            return None
+        body = json.dumps({"jsonrpc": "2.0", "id": self._next_id(),
+                           "method": method, "params": params}).encode()
+        req = urllib.request.Request(srv["url"], data=body,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read())
+                return data.get("result")
+        except Exception as e:
+            print(f"[MCP] SSE error ({server_name}/{method}): {e}", flush=True)
+        return None
+
+    def call_tool(self, server_name, tool_name, arguments):
+        srv = self._servers.get(server_name)
+        if not srv:
+            return f"MCP server '{server_name}' not connected"
+        params = {"name": tool_name,
+                  "arguments": arguments if isinstance(arguments, dict) else {"input": str(arguments)}}
+        if srv["type"] == "stdio":
+            resp = self._rpc(server_name, "tools/call", params)
+        else:
+            resp = self._sse_post(server_name, "tools/call", params)
+        if resp and "content" in resp:
+            return "\n".join(c.get("text", str(c)) for c in resp["content"])
+        return str(resp) if resp else "No response from MCP server"
+
+    def list_tools(self):
+        return dict(self._tools)
+
+    def disconnect_all(self):
+        for name, srv in self._servers.items():
+            if srv["type"] == "stdio" and srv.get("process"):
+                try:
+                    srv["process"].terminate()
+                    srv["process"].wait(timeout=5)
+                except Exception:
+                    pass
+        self._servers.clear()
+        self._tools.clear()
+
+    def status(self):
+        s = len(self._servers)
+        t = len(self._tools)
+        names = list(self._servers.keys())
+        return f"{s} server(s), {t} tool(s) | {', '.join(names) if names else 'none'}"
+
+
+def _load_mcp_servers(mcp_client):
+    loaded = 0
+    if HC_MCP_CONFIG and os.path.exists(HC_MCP_CONFIG):
+        try:
+            with open(HC_MCP_CONFIG) as f:
+                data = json.load(f)
+            servers = data if isinstance(data, dict) else data.get("mcpServers", data.get("servers", {}))
+            for name, cfg in servers.items():
+                if cfg.get("url"):
+                    if mcp_client.connect_sse(name, cfg["url"]):
+                        loaded += 1
+                elif cfg.get("command"):
+                    args = cfg.get("args", [])
+                    env = cfg.get("env")
+                    if mcp_client.connect_stdio(name, cfg["command"], args, env):
+                        loaded += 1
+        except Exception as e:
+            print(f"[MCP] Config load error: {e}", flush=True)
+    if HC_MCP_SERVERS:
+        for entry in HC_MCP_SERVERS.split(","):
+            parts = [p.strip() for p in entry.strip().split("|")]
+            if len(parts) < 2:
+                continue
+            name = parts[0]
+            if parts[1].startswith("http"):
+                if mcp_client.connect_sse(name, parts[1]):
+                    loaded += 1
+            else:
+                cmd = parts[1]
+                args = parts[2:] if len(parts) > 2 else []
+                if mcp_client.connect_stdio(name, cmd, args):
+                    loaded += 1
+    return loaded
+
+
+# ═══ SSH BACKEND (Remote Execution) ══════════════════════════════════════════
+
+class SSHBackend:
+    """Execute commands on remote hosts via system ssh/scp."""
+
+    def __init__(self):
+        self.hosts = {}
+        self._load_hosts()
+
+    def _load_hosts(self):
+        if HC_SSH_HOSTS:
+            for entry in HC_SSH_HOSTS.split(","):
+                entry = entry.strip()
+                if ":" not in entry:
+                    continue
+                name, rest = entry.split(":", 1)
+                parts = rest.rsplit(":", 1)
+                user_host = parts[0]
+                port = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 22
+                if "@" in user_host:
+                    user, host = user_host.split("@", 1)
+                else:
+                    user, host = "", user_host
+                self.hosts[name.strip()] = {"user": user, "host": host, "port": port, "key": HC_SSH_KEY}
+        config_path = os.environ.get("HC_SSH_CONFIG", "")
+        if config_path and os.path.exists(config_path):
+            try:
+                with open(config_path) as f:
+                    data = json.load(f)
+                for name, cfg in data.items():
+                    self.hosts[name] = {
+                        "user": cfg.get("user", ""),
+                        "host": cfg.get("host", ""),
+                        "port": cfg.get("port", 22),
+                        "key": cfg.get("key", HC_SSH_KEY),
+                    }
+            except Exception as e:
+                print(f"[SSH] Config error: {e}", flush=True)
+
+    def _ssh_base(self, name):
+        h = self.hosts.get(name)
+        if not h:
+            return None
+        cmd = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10"]
+        if h["key"]:
+            cmd += ["-i", h["key"]]
+        cmd += ["-p", str(h["port"])]
+        target = f"{h['user']}@{h['host']}" if h["user"] else h["host"]
+        cmd.append(target)
+        return cmd
+
+    def execute(self, name, command):
+        base = self._ssh_base(name)
+        if not base:
+            return f"Unknown host: {name}. Available: {', '.join(self.hosts.keys())}"
+        if is_dangerous(command):
+            return f"BLOCKED: Dangerous command on remote host {name}"
+        try:
+            r = subprocess.run(base + [command], capture_output=True, text=True, timeout=60)
+            out = (r.stdout + r.stderr).strip()
+            return f"[{name} exit {r.returncode}]\n{out}" if out else f"[{name} exit {r.returncode}]"
+        except subprocess.TimeoutExpired:
+            return f"[{name}] Command timed out (60s)"
+        except Exception as e:
+            return f"[{name}] SSH error: {e}"
+
+    def upload(self, name, local_path, remote_path):
+        h = self.hosts.get(name)
+        if not h:
+            return f"Unknown host: {name}"
+        cmd = ["scp", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10"]
+        if h["key"]:
+            cmd += ["-i", h["key"]]
+        cmd += ["-P", str(h["port"])]
+        target = f"{h['user']}@{h['host']}:{remote_path}" if h["user"] else f"{h['host']}:{remote_path}"
+        cmd += [local_path, target]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            return f"Uploaded {local_path} -> {name}:{remote_path}" if r.returncode == 0 else f"SCP error: {r.stderr}"
+        except Exception as e:
+            return f"SCP error: {e}"
+
+    def download(self, name, remote_path, local_path):
+        h = self.hosts.get(name)
+        if not h:
+            return f"Unknown host: {name}"
+        cmd = ["scp", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10"]
+        if h["key"]:
+            cmd += ["-i", h["key"]]
+        cmd += ["-P", str(h["port"])]
+        source = f"{h['user']}@{h['host']}:{remote_path}" if h["user"] else f"{h['host']}:{remote_path}"
+        cmd += [source, local_path]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            return f"Downloaded {name}:{remote_path} -> {local_path}" if r.returncode == 0 else f"SCP error: {r.stderr}"
+        except Exception as e:
+            return f"SCP error: {e}"
+
+    def list_hosts(self):
+        if not self.hosts:
+            return "(no SSH hosts configured)"
+        lines = []
+        for name, h in self.hosts.items():
+            target = f"{h['user']}@{h['host']}:{h['port']}" if h["user"] else f"{h['host']}:{h['port']}"
+            lines.append(f"  {name}: {target}")
+        return "\n".join(lines)
+
+    @property
+    def available(self):
+        return bool(self.hosts)
+
+    def status(self):
+        return f"{len(self.hosts)} host(s): {', '.join(self.hosts.keys())}" if self.hosts else "off"
+
+
+# ═══ TERMINAL UI (Rich ANSI CLI) ═════════════════════════════════════════════
+
+class TUI:
+    """Terminal UI with colored output, status bar, panels, and spinner."""
+
+    RESET   = "\033[0m"
+    BOLD    = "\033[1m"
+    DIM     = "\033[2m"
+    RED     = "\033[91m"
+    GREEN   = "\033[92m"
+    YELLOW  = "\033[93m"
+    BLUE    = "\033[94m"
+    MAGENTA = "\033[95m"
+    CYAN    = "\033[96m"
+    WHITE   = "\033[97m"
+    GRAY    = "\033[90m"
+    BG_BLUE = "\033[44m"
+    BG_GRAY = "\033[100m"
+
+    def __init__(self, agent_name="HyperClaw"):
+        self.agent_name = agent_name
+        self.width = self._term_width()
+        self.enabled = self._check_ansi()
+        self._spinner_chars = "|/-\\"
+        self._spinner_idx = 0
+        self._spinner_running = False
+
+    def _term_width(self):
+        try:
+            return os.get_terminal_size().columns
+        except Exception:
+            return 80
+
+    def _check_ansi(self):
+        if HC_TUI == "off":
+            return False
+        if not os.isatty(1):
+            return False
+        if platform.system() == "Windows":
+            try:
+                import ctypes
+                kernel32 = ctypes.windll.kernel32
+                kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), 7)
+                return True
+            except Exception:
+                return HC_TUI == "on"
+        return True
+
+    def _c(self, color, text):
+        return f"{color}{text}{self.RESET}" if self.enabled else text
+
+    def banner(self, version="v7", provider="", tools_count=0, extra_lines=None):
+        w = self.width
+        if not self.enabled:
+            print(f"{'=' * w}")
+            print(f" HyperClaw Autonomous Agent — JARVIS {version}")
+            print(f"{'=' * w}")
+            return
+        line = "=" * (w - 2)
+        print(f"\n{self.CYAN}{self.BOLD}{'=' * w}{self.RESET}")
+        title = f"  HyperClaw Autonomous Agent  —  JARVIS {version}  "
+        print(f"{self.CYAN}{self.BOLD}{title.center(w)}{self.RESET}")
+        if provider:
+            info = f"  Provider: {provider} | Tools: {tools_count}  "
+            print(f"{self.GREEN}{info.center(w)}{self.RESET}")
+        if extra_lines:
+            for el in extra_lines:
+                print(f"{self.GRAY}{el.center(w)}{self.RESET}")
+        print(f"{self.CYAN}{self.BOLD}{'=' * w}{self.RESET}")
+
+    def status_bar(self, parts):
+        if not self.enabled:
+            return
+        w = self.width
+        text = " | ".join(parts)
+        padded = text[:w].ljust(w)
+        print(f"{self.BG_BLUE}{self.WHITE}{self.BOLD}{padded}{self.RESET}", flush=True)
+
+    def user_msg(self, text):
+        prefix = self._c(self.CYAN + self.BOLD, "You: ")
+        print(f"\n{prefix}{text}")
+
+    def agent_msg(self, text):
+        prefix = self._c(self.GREEN + self.BOLD, "Agent: ")
+        lines = text.split("\n")
+        print(f"\n{prefix}{lines[0]}")
+        for line in lines[1:]:
+            print(f"       {line}")
+
+    def tool_msg(self, name, input_str, output=""):
+        header = self._c(self.YELLOW, f"  > {name}")
+        dim_input = self._c(self.GRAY, f"({input_str[:60]})")
+        print(f"{header} {dim_input}")
+        if output:
+            for line in output[:300].split("\n")[:5]:
+                print(f"    {self._c(self.DIM, line)}")
+
+    def step_msg(self, step, action, thought=""):
+        badge = self._c(self.MAGENTA + self.BOLD, f"[Step {step}]")
+        act = self._c(self.YELLOW, action)
+        print(f"\n{badge} {act}")
+        if thought:
+            print(f"  {self._c(self.GRAY, thought[:120])}")
+
+    def error_msg(self, text):
+        print(f"\n{self._c(self.RED + self.BOLD, 'ERROR:')} {self._c(self.RED, text)}")
+
+    def success_msg(self, text):
+        print(f"{self._c(self.GREEN + self.BOLD, 'OK:')} {text}")
+
+    def info_msg(self, label, value):
+        print(f"  {self._c(self.CYAN, label + ':')} {value}")
+
+    def panel(self, title, content, color=None):
+        color = color or self.CYAN
+        w = min(self.width - 4, 76)
+        border = "-" * (w - len(title) - 4)
+        print(f"\n{self._c(color, f'+-- {title} {border}+')}")
+        for row in content.split("\n")[:20]:
+            print(f"{self._c(color, '|')} {row[:w - 3]}")
+        print(f"{self._c(color, '+' + '-' * (w - 1) + '+')}")
+
+    def spinner_start(self, msg="Thinking"):
+        self._spinner_running = True
+        def _spin():
+            while self._spinner_running:
+                ch = self._spinner_chars[self._spinner_idx % len(self._spinner_chars)]
+                self._spinner_idx += 1
+                if self.enabled:
+                    print(f"\r{self._c(self.CYAN, ch)} {self._c(self.GRAY, msg)}...", end="", flush=True)
+                time.sleep(0.15)
+            if self.enabled:
+                print(f"\r{' ' * 40}\r", end="", flush=True)
+        self._spin_thread = threading.Thread(target=_spin, daemon=True)
+        self._spin_thread.start()
+
+    def spinner_stop(self):
+        self._spinner_running = False
+        if hasattr(self, "_spin_thread"):
+            self._spin_thread.join(timeout=1)
+
+    def divider(self, char="-"):
+        print(self._c(self.GRAY, char * self.width))
+
+    def prompt(self):
+        if self.enabled:
+            try:
+                return input(f"\n{self.CYAN}{self.BOLD}>{self.RESET} ")
+            except EOFError:
+                return None
+        try:
+            return input("\n> ")
+        except EOFError:
+            return None
+
+    @property
+    def active(self):
+        return self.enabled
+
+
+# ═══ TRAJECTORY RECORDER (Research / Training) ═══════════════════════════════
+
+class TrajectoryRecorder:
+    """Records ReAct trajectories for LLM fine-tuning and research."""
+
+    def __init__(self, output_dir=""):
+        self.output_dir = output_dir or os.path.join(WORKSPACE, "trajectories")
+        self.recording = HC_RECORD == "on"
+        self._current = None
+        try:
+            os.makedirs(self.output_dir, exist_ok=True)
+        except Exception:
+            pass
+
+    def start(self, task_type="", payload=""):
+        if not self.recording:
+            return None
+        self._current = {
+            "id": f"traj_{int(time.time())}",
+            "timestamp": datetime.now().isoformat(),
+            "task_type": task_type,
+            "query": payload,
+            "system_prompt": "",
+            "steps": [],
+            "result": "",
+            "total_steps": 0,
+            "success": False,
+        }
+        return self._current["id"]
+
+    def record_system(self, system_prompt):
+        if self._current:
+            self._current["system_prompt"] = system_prompt[:4000]
+
+    def record_step(self, step_num, thought, action, action_input, observation):
+        if not self._current:
+            return
+        self._current["steps"].append({
+            "step": step_num,
+            "thought": thought,
+            "action": action,
+            "action_input": action_input,
+            "observation": observation[:2000],
+        })
+
+    def finish(self, result, success=True):
+        if not self._current:
+            return
+        self._current["result"] = result[:4000]
+        self._current["total_steps"] = len(self._current["steps"])
+        self._current["success"] = success
+        path = os.path.join(self.output_dir, "trajectories.jsonl")
+        try:
+            with open(path, "a") as f:
+                f.write(json.dumps(self._current) + "\n")
+        except Exception as e:
+            print(f"[Trajectory] Write error: {e}", flush=True)
+        self._current = None
+
+    def export_openai(self, output_path=""):
+        path = output_path or os.path.join(self.output_dir, "openai_finetune.jsonl")
+        trajs = self._load_all()
+        count = 0
+        with open(path, "w") as f:
+            for traj in trajs:
+                messages = []
+                if traj.get("system_prompt"):
+                    messages.append({"role": "system", "content": traj["system_prompt"]})
+                messages.append({"role": "user", "content": traj["query"]})
+                steps_text = ""
+                for step in traj.get("steps", []):
+                    steps_text += json.dumps({"thought": step["thought"], "action": step["action"],
+                                              "action_input": step["action_input"]}) + "\n"
+                if traj.get("result"):
+                    steps_text += json.dumps({"thought": "done", "action": "finish", "action_input": traj["result"]})
+                messages.append({"role": "assistant", "content": steps_text})
+                f.write(json.dumps({"messages": messages}) + "\n")
+                count += 1
+        return f"Exported {count} trajectories to {path} (OpenAI fine-tune format)"
+
+    def export_sharegpt(self, output_path=""):
+        path = output_path or os.path.join(self.output_dir, "sharegpt.json")
+        trajs = self._load_all()
+        conversations = []
+        for traj in trajs:
+            conv = {"conversations": []}
+            if traj.get("system_prompt"):
+                conv["conversations"].append({"from": "system", "value": traj["system_prompt"]})
+            conv["conversations"].append({"from": "human", "value": traj["query"]})
+            for step in traj.get("steps", []):
+                conv["conversations"].append({
+                    "from": "gpt",
+                    "value": json.dumps({"thought": step["thought"], "action": step["action"],
+                                          "action_input": step["action_input"]}),
+                })
+                conv["conversations"].append({"from": "human", "value": f"Observation: {step['observation']}"})
+            if traj.get("result"):
+                conv["conversations"].append({
+                    "from": "gpt",
+                    "value": json.dumps({"thought": "done", "action": "finish", "action_input": traj["result"]}),
+                })
+            conversations.append(conv)
+        with open(path, "w") as f:
+            json.dump(conversations, f, indent=2)
+        return f"Exported {len(conversations)} trajectories to {path} (ShareGPT format)"
+
+    def _load_all(self):
+        path = os.path.join(self.output_dir, "trajectories.jsonl")
+        if not os.path.exists(path):
+            return []
+        trajs = []
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        trajs.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+        return trajs
+
+    def batch_queries(self, queries_file):
+        if not os.path.exists(queries_file):
+            return []
+        queries = []
+        with open(queries_file) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    queries.append(line)
+        return queries
+
+    def stats(self):
+        trajs = self._load_all()
+        if not trajs:
+            return "No trajectories recorded"
+        total = len(trajs)
+        ok = sum(1 for t in trajs if t.get("success"))
+        avg = sum(t.get("total_steps", 0) for t in trajs) / max(total, 1)
+        return (f"Trajectories: {total} | Success: {ok}/{total} ({ok * 100 // max(total, 1)}%) | "
+                f"Avg steps: {avg:.1f} | Dir: {self.output_dir}")
+
+    def status(self):
+        count = len(self._load_all())
+        return f"{'recording' if self.recording else 'idle'} | {count} saved | {self.output_dir}"
+
+
 # ═══ SYSTEM DETECTION ════════════════════════════════════════════════════════
 
 def detect_system():
@@ -2904,7 +3524,7 @@ class ToolRegistry:
         return list(self._tools.keys())
 
 
-def build_tools(conn, memory, skills, scheduler, trading=None):
+def build_tools(conn, memory, skills, scheduler, trading=None, ssh=None, mcp=None, trajectory=None):
     tools = ToolRegistry()
 
     # ── Core tools ──
@@ -3166,6 +3786,126 @@ def build_tools(conn, memory, skills, scheduler, trading=None):
         tools.register("set_ta_config",   "Change TA parameters. Input: param=value,... (e.g. RSI_PERIOD=21, SL_ATR_MULT=1.5, SUPERTREND_MULT=2)", tool_set_ta_config)
         tools.register("ta_config",       "Show current TA configuration parameters", tool_ta_config)
 
+    # ── SSH tools (registered if any hosts configured) ──
+
+    if ssh and ssh.available:
+        def tool_ssh_exec(cmd):
+            """Execute command on remote host. Input: host|command"""
+            parts = cmd.split("|", 1)
+            if len(parts) < 2: return f"Format: host|command. Hosts: {', '.join(ssh.hosts.keys())}"
+            return ssh.execute(parts[0].strip(), parts[1].strip())
+
+        def tool_ssh_upload(cmd):
+            """Upload file to remote host. Input: host|local_path|remote_path"""
+            parts = cmd.split("|", 2)
+            if len(parts) < 3: return "Format: host|local_path|remote_path"
+            return ssh.upload(parts[0].strip(), parts[1].strip(), parts[2].strip())
+
+        def tool_ssh_download(cmd):
+            """Download file from remote host. Input: host|remote_path|local_path"""
+            parts = cmd.split("|", 2)
+            if len(parts) < 3: return "Format: host|remote_path|local_path"
+            return ssh.download(parts[0].strip(), parts[1].strip(), parts[2].strip())
+
+        def tool_ssh_hosts(_):
+            """List configured SSH hosts."""
+            return ssh.list_hosts()
+
+        tools.register("ssh_exec",     "Execute command on remote host. Input: host|command", tool_ssh_exec)
+        tools.register("ssh_upload",   "Upload file to remote host. Input: host|local|remote", tool_ssh_upload)
+        tools.register("ssh_download", "Download file from remote host. Input: host|remote|local", tool_ssh_download)
+        tools.register("ssh_hosts",    "List configured SSH remote hosts", tool_ssh_hosts)
+
+    # ── MCP tools (auto-registered from connected MCP servers) ──
+
+    if mcp:
+        mcp_tools = mcp.list_tools()
+        for tool_name, (server_name, orig_name, desc) in mcp_tools.items():
+            sn, on = server_name, orig_name
+            def _make_mcp_tool(s=sn, o=on):
+                def _call(input_str):
+                    try:
+                        args = json.loads(input_str) if input_str.strip().startswith("{") else {"input": input_str}
+                    except json.JSONDecodeError:
+                        args = {"input": input_str}
+                    return mcp.call_tool(s, o, args)
+                return _call
+            tools.register(tool_name, f"[MCP:{server_name}] {desc}", _make_mcp_tool())
+
+        def tool_mcp_status(_):
+            """Show MCP server status and available tools."""
+            lines = [f"MCP: {mcp.status()}"]
+            for tname, (sname, oname, desc) in mcp.list_tools().items():
+                lines.append(f"  {tname}: {desc[:60]}")
+            return "\n".join(lines)
+
+        def tool_mcp_connect(cmd):
+            """Connect to an MCP server. Input: name|command|arg1|arg2 or name|http://url"""
+            parts = [p.strip() for p in cmd.split("|")]
+            if len(parts) < 2: return "Format: name|command|args... or name|http://url"
+            name = parts[0]
+            if parts[1].startswith("http"):
+                ok = mcp.connect_sse(name, parts[1])
+            else:
+                ok = mcp.connect_stdio(name, parts[1], parts[2:] if len(parts) > 2 else [])
+            if ok:
+                new_tools = {k: v for k, v in mcp.list_tools().items() if k not in tools.names()}
+                for tn, (sn, on, desc) in new_tools.items():
+                    s2, o2 = sn, on
+                    def _mk(s=s2, o=o2):
+                        def _c(inp):
+                            try: a = json.loads(inp) if inp.strip().startswith("{") else {"input": inp}
+                            except json.JSONDecodeError: a = {"input": inp}
+                            return mcp.call_tool(s, o, a)
+                        return _c
+                    tools.register(tn, f"[MCP:{sn}] {desc}", _mk())
+                return f"Connected to {name}. New tools: {', '.join(new_tools.keys()) or 'none'}"
+            return f"Failed to connect to {name}"
+
+        tools.register("mcp_status",  "Show MCP servers and tools", tool_mcp_status)
+        tools.register("mcp_connect", "Connect to MCP server. Input: name|command|args or name|url", tool_mcp_connect)
+
+    # ── Trajectory / Research tools ──
+
+    if trajectory:
+        def tool_traj_toggle(cmd):
+            """Toggle trajectory recording. Input: on or off"""
+            cmd = cmd.strip().lower()
+            if cmd == "on":
+                trajectory.recording = True
+                return "Trajectory recording: ON"
+            elif cmd == "off":
+                trajectory.recording = False
+                return "Trajectory recording: OFF"
+            return f"Recording: {'ON' if trajectory.recording else 'OFF'}"
+
+        def tool_traj_export(cmd):
+            """Export trajectories. Input: openai or sharegpt [|output_path]"""
+            parts = cmd.split("|", 1)
+            fmt = parts[0].strip().lower()
+            path = parts[1].strip() if len(parts) > 1 else ""
+            if fmt == "openai":
+                return trajectory.export_openai(path)
+            elif fmt == "sharegpt":
+                return trajectory.export_sharegpt(path)
+            return "Format: openai or sharegpt [|output_path]"
+
+        def tool_traj_batch(cmd):
+            """Load queries from file for batch trajectory generation. Input: file_path"""
+            queries = trajectory.batch_queries(cmd.strip())
+            if isinstance(queries, str): return queries
+            if not queries: return "No queries found in file"
+            return f"Loaded {len(queries)} queries. Use these as tasks to generate training data."
+
+        def tool_traj_stats(_):
+            """Show trajectory recording statistics."""
+            return trajectory.stats()
+
+        tools.register("traj_record",  "Toggle trajectory recording on/off. Input: on or off", tool_traj_toggle)
+        tools.register("traj_export",  "Export trajectories for training. Input: openai|path or sharegpt|path", tool_traj_export)
+        tools.register("traj_batch",   "Load queries from file for batch runs. Input: file_path", tool_traj_batch)
+        tools.register("traj_stats",   "Show trajectory recording stats", tool_traj_stats)
+
     return tools
 
 
@@ -3210,7 +3950,12 @@ class AutonomousAgent:
         self.skills = SkillEngine(conn, agent_id)
         self.scheduler = Scheduler(conn, agent_id)
         self.trading = TradingEngine(conn, agent_id) if TRADING_ENABLED != "off" else None
-        self.tools = build_tools(conn, self.memory, self.skills, self.scheduler, self.trading)
+        self.ssh = SSHBackend() if HC_SSH_HOSTS or os.environ.get("HC_SSH_CONFIG") else None
+        self.mcp = MCPClient()
+        self.trajectory = TrajectoryRecorder(HC_TRAJ_DIR)
+        self.tui = TUI(agent_id)
+        self.tools = build_tools(conn, self.memory, self.skills, self.scheduler,
+                                 self.trading, self.ssh, self.mcp, self.trajectory)
         self.rules = RuleEngine()
         self.chain = None
         self.swarm = None
@@ -3218,32 +3963,42 @@ class AutonomousAgent:
         self.voice = VoiceEngine() if VOICE_ENABLED != "off" else None
 
     def boot(self, sys_info):
-        print(f"[{self.agent_id}] System: {sys_info['os']} {sys_info['arch']} | "
-              f"RAM: {sys_info['ram_gb']}GB | CPU: {sys_info['cpu_cores']} | "
-              f"GPU: {'Y' if sys_info['has_gpu'] else 'N'} | "
-              f"Mobile: {'Y' if sys_info['is_mobile'] else 'N'}", flush=True)
-
         self.chain = auto_configure(sys_info)
         has_llm = self.chain.is_available()
         mode = "AUTONOMOUS" if has_llm else "OFFLINE"
 
-        # Initialize swarm with the provider chain
+        # Initialize swarm
         self.swarm = SwarmEngine(self.chain, self.tools, self.agent_id)
-        # Register swarm tools now that chain is available
         self._register_swarm_tools()
 
-        print(f"[{self.agent_id}] Role: {self.role} | Mode: {mode}", flush=True)
-        print(f"[{self.agent_id}] Provider: {self.chain.active_name()}", flush=True)
-        print(f"[{self.agent_id}] Chain: {' → '.join(self.chain.provider_names())}", flush=True)
+        # Connect MCP servers
+        mcp_count = _load_mcp_servers(self.mcp)
+
+        # TUI banner
+        extra = [
+            f"{sys_info['os']} {sys_info['arch']} | RAM: {sys_info['ram_gb']}GB | CPU: {sys_info['cpu_cores']} | GPU: {'Y' if sys_info['has_gpu'] else 'N'}",
+        ]
+        self.tui.banner(version="v7", provider=self.chain.active_name(),
+                        tools_count=len(self.tools.names()), extra_lines=extra)
+
         voice_status = self.voice.status() if self.voice and self.voice.available else "off"
         trade_status = self.trading.status() if self.trading else "off"
         swarm_status = self.swarm.status() if self.swarm else "off"
-        print(f"[{self.agent_id}] Tools: {len(self.tools.names())} | "
-              f"Skills: {len(self.skills.list_all())} | "
-              f"FTS: {'yes' if self.memory.has_fts else 'no'} | "
-              f"Voice: {voice_status}", flush=True)
-        print(f"[{self.agent_id}] Trading: {trade_status}", flush=True)
-        print(f"[{self.agent_id}] Swarm: {swarm_status}", flush=True)
+        ssh_status = self.ssh.status() if self.ssh else "off"
+        mcp_status = self.mcp.status() if mcp_count else "off"
+        traj_status = self.trajectory.status()
+
+        self.tui.info_msg("Role", f"{self.role} | Mode: {mode}")
+        self.tui.info_msg("Provider", self.chain.active_name())
+        self.tui.info_msg("Chain", " -> ".join(self.chain.provider_names()))
+        self.tui.info_msg("Tools", f"{len(self.tools.names())} | Skills: {len(self.skills.list_all())} | FTS: {'yes' if self.memory.has_fts else 'no'}")
+        self.tui.info_msg("Voice", voice_status)
+        self.tui.info_msg("Trading", trade_status)
+        self.tui.info_msg("Swarm", swarm_status)
+        self.tui.info_msg("SSH", ssh_status)
+        self.tui.info_msg("MCP", mcp_status)
+        self.tui.info_msg("Trajectory", traj_status)
+        self.tui.divider()
 
         self.memory.remember("_boot", datetime.now().isoformat())
         self.memory.remember("_mode", mode)
@@ -3378,7 +4133,7 @@ TRADING: {self.trading.status()}
   - ALWAYS include stoploss and target with every trade recommendation
   - Use screener to find opportunities, market_quote for live prices
   - Paper trading is default — real trades only with broker API configured
-  - Risk: max {HC_MAX_POS_PCT}% per position, daily loss cap ₹{HC_DAILY_LOSS:,.0f}
+  - Risk: max {HC_MAX_POS_PCT}% per position, daily loss cap INR {HC_DAILY_LOSS:,.0f}
   - Indian market (NSE): hours 9:15-15:30 IST, symbols like RELIANCE, TCS, INFY
 """
 
@@ -3393,6 +4148,19 @@ SWARM: {self.swarm.status()}
   - Use swarm for complex/multi-part tasks. Use single tools for simple tasks.
 """
 
+        ssh_hint = ""
+        if self.ssh and self.ssh.available:
+            ssh_hint = f"\nSSH: {self.ssh.status()}\n  - ssh_exec: run command on remote host (host|command)\n  - ssh_upload/ssh_download: transfer files\n"
+
+        mcp_hint = ""
+        mcp_tools = self.mcp.list_tools() if self.mcp else {}
+        if mcp_tools:
+            mcp_hint = f"\nMCP: {self.mcp.status()}\n  MCP tools are prefixed with mcp_ and available as regular tools.\n"
+
+        traj_hint = ""
+        if self.trajectory.recording:
+            traj_hint = "\nTRAJECTORY: Recording ON. All ReAct steps are being saved for training.\n"
+
         system = f"""You are {self.agent_id}, an autonomous AI agent in the HyperClaw system.
 Role: {self.role}
 
@@ -3404,7 +4172,7 @@ MEMORIES:
 
 LEARNED SKILLS:
 {skill_lines or '  (none yet)'}
-{voice_hint}{trade_hint}{swarm_hint}
+{voice_hint}{trade_hint}{swarm_hint}{ssh_hint}{mcp_hint}{traj_hint}
 Reply with one JSON object per step:
 {{"thought":"reasoning","action":"tool_name","action_input":"input"}}
 Use "finish" action when done. After complex multi-step tasks, consider using create_skill to save reusable skills."""
@@ -3412,15 +4180,23 @@ Use "finish" action when done. After complex multi-step tasks, consider using cr
         history = f"Task [{task_type}]: {payload}"
         step_log = []
 
+        # Start trajectory recording
+        traj_id = self.trajectory.start(task_type, payload)
+        if traj_id:
+            self.trajectory.record_system(system)
+
         for step in range(1, MAX_STEPS + 1):
-            # Compress history if too long
             if len(history) > 6000:
                 history = self._compress(history)
 
             prompt = f"{history}\n\nStep {step}:"
+            self.tui.spinner_start("Thinking")
             raw = self.chain.generate(prompt, system=system)
+            self.tui.spinner_stop()
+
             if not raw:
                 self.memory.log_task(task_type, payload, "LLM unavailable", step)
+                self.trajectory.finish("LLM unavailable", success=False)
                 return self._offline_fallback(task_type, payload)
 
             parsed = self._parse(raw)
@@ -3429,23 +4205,26 @@ Use "finish" action when done. After complex multi-step tasks, consider using cr
                 continue
 
             thought, action, action_input = parsed
-            print(f"[{self.agent_id}] Step {step}: {action}({action_input[:40]})", flush=True)
+            self.tui.step_msg(step, action, thought)
 
             if action == "finish":
                 result = action_input
                 self.memory.log_task(task_type, payload, result, step)
-                # Auto-learn: if task took 3+ steps, suggest saving as skill
+                self.trajectory.finish(result, success=True)
                 if step >= 3 and step_log:
                     self._maybe_learn_skill(task_type, payload, step_log)
                 return result
 
             observation = self.tools.execute(action, action_input)
+            self.tui.tool_msg(action, action_input, observation)
+            self.trajectory.record_step(step, thought, action, action_input, observation)
             step_log.append({"action": action, "input": action_input})
             history += (f"\nStep {step}: Thought: {thought}\n"
                        f"Action: {action}({action_input})\nObservation: {observation[:600]}")
 
         result = f"Reached {MAX_STEPS} steps."
         self.memory.log_task(task_type, payload, result, MAX_STEPS)
+        self.trajectory.finish(result, success=False)
         return result
 
     def _compress(self, history):
@@ -3525,10 +4304,6 @@ _active_voice = None
 def main():
     global _active_voice
 
-    print(f"[{AGENT_ID}] ════════════════════════════════════════", flush=True)
-    print(f"[{AGENT_ID}] HyperClaw Autonomous Agent — JARVIS v4", flush=True)
-    print(f"[{AGENT_ID}] ════════════════════════════════════════", flush=True)
-
     sys_info = detect_system()
     config = load_agent_config()
     conn = get_db()
@@ -3539,15 +4314,12 @@ def main():
     agent = AutonomousAgent(AGENT_ID, conn, config)
     agent.boot(sys_info)
 
-    # Expose voice engine globally so voice tools can use it
     if agent.voice and agent.voice.available:
         _active_voice = agent.voice
-        print(f"[{AGENT_ID}] Voice: {agent.voice.status()}", flush=True)
 
     conn.execute("UPDATE agents SET status='running',last_seen=datetime('now') WHERE id=?", (AGENT_ID,))
     conn.commit()
 
-    # Interactive voice mode (stdin is a terminal and voice STT is available)
     voice_interactive = (agent.voice and agent.voice.has_stt
                          and VOICE_ENABLED in ("on", "auto")
                          and os.isatty(0))
@@ -3563,24 +4335,26 @@ def main():
             try:
                 conn.execute("UPDATE message_queue SET status='processing',updated_at=datetime('now') WHERE id=?", (task_id,))
                 conn.commit()
+                agent.tui.user_msg(f"[{task['task_type']}] {task['payload'][:100]}")
                 result = agent.process(task["task_type"], task["payload"])
-                # Speak the result if voice is active
+                agent.tui.agent_msg(result[:500])
                 if _active_voice and _active_voice.has_tts:
                     _active_voice.speak(result[:300])
                 conn.execute("UPDATE message_queue SET status='done',payload=?,updated_at=datetime('now') WHERE id=?", (result[:4000], task_id))
                 conn.commit()
             except Exception as e:
+                agent.tui.error_msg(str(e)[:200])
                 conn.execute("UPDATE message_queue SET status='failed',error_msg=?,retries=retries+1,updated_at=datetime('now') WHERE id=?",
                              (traceback.format_exc()[:500], task_id))
                 conn.commit()
 
-        # ── Voice input (interactive mode — listen when idle) ──
+        # ── Voice input ──
         if voice_interactive and tick % 3 == 0:
             text, lang = agent.voice.listen(duration=3)
             if text and text.strip():
-                print(f"[{AGENT_ID}] Voice ({lang}): {text}", flush=True)
+                agent.tui.user_msg(f"[Voice/{lang}] {text}")
                 result = agent.process("voice", text)
-                print(f"[{AGENT_ID}] → {result[:200]}", flush=True)
+                agent.tui.agent_msg(result[:300])
                 if _active_voice and _active_voice.has_tts:
                     _active_voice.speak(result[:300], lang=lang)
 
@@ -3594,14 +4368,16 @@ def main():
         if tick % 60 == 0: agent.proactive_check()
         time.sleep(1)
 
+    # Cleanup
+    if agent.mcp:
+        agent.mcp.disconnect_all()
     conn.execute("UPDATE agents SET status='stopped' WHERE id=?", (AGENT_ID,))
     conn.commit()
     conn.close()
-    print(f"[{AGENT_ID}] Stopped.", flush=True)
+    agent.tui.success_msg("Agent stopped.")
 
 if __name__ == "__main__":
     main()
-
 PYTHON
 
   info "Building hyperclaw-agent Docker image..."

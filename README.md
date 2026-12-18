@@ -2,7 +2,7 @@
 
 **Autonomous multi-agent AI orchestration for minimal hardware.**
 
-A self-thinking agent system that runs a full multi-agent AI stack on a 1-core, 1GB RAM VPS. Agents think autonomously using a ReAct reasoning loop, use tools, persist memory, and delegate to each other — with multi-language voice I/O (JARVIS-style), multi-provider LLM support, and zero cloud dependency.
+A self-thinking agent system that runs a full multi-agent AI stack on a 1-core, 1GB RAM VPS. Agents think autonomously using a ReAct reasoning loop, use 52+ tools, persist memory, and delegate to each other — with MCP protocol support, multi-language voice I/O, SSH remote backends, Indian market trading, provider-distributed swarm parallelism, trajectory recording for training, full terminal UI, and zero cloud dependency.
 
 ```
  ┌──────────────────────────────────────────────────────────────┐
@@ -172,7 +172,7 @@ Task arrives → Rule engine check → (fast path: direct tool execution)
 4. **ReAct loop** thinks autonomously for complex tasks — up to 12 steps of Think → Act → Observe
 5. **Proactive monitoring** — rechecks LLM availability every 60s, auto-switches when providers come online
 
-### Built-in Tools (40)
+### Built-in Tools (52)
 
 | Tool | Description |
 |------|-------------|
@@ -216,6 +216,17 @@ Task arrives → Rule engine check → (fast path: direct tool execution)
 | `swarm_pipeline` | Sequential stages across providers |
 | `swarm_map` | Apply task to items in parallel (map-reduce) |
 | `swarm_status` | Show swarm providers and status |
+| `ssh_exec` | Execute command on remote host via SSH |
+| `ssh_upload` | Upload file to remote host via SCP |
+| `ssh_download` | Download file from remote host via SCP |
+| `ssh_hosts` | List configured SSH remote hosts |
+| `mcp_status` | Show MCP servers and available tools |
+| `mcp_connect` | Connect to an MCP server at runtime |
+| `mcp_*` | *(auto-registered from connected MCP servers)* |
+| `traj_record` | Toggle trajectory recording on/off |
+| `traj_export` | Export trajectories for training (OpenAI/ShareGPT) |
+| `traj_batch` | Load queries from file for batch runs |
+| `traj_stats` | Show trajectory recording statistics |
 
 ### Voice I/O (Multi-Language)
 
@@ -451,6 +462,140 @@ HC_EXTRA_PROVIDERS="LocalAI|http://localhost:8080/v1|no-key|my-model,Together|ht
 ```
 
 All providers work with the swarm — more providers = more parallel workers at zero extra cost.
+
+### MCP Support (Model Context Protocol)
+
+HyperClaw can connect to any MCP server — stdio (subprocess) or SSE (HTTP) — and automatically discover and register tools from them. This means you can plug in thousands of community MCP servers (databases, APIs, file systems, etc.) and the agent can use them as native tools.
+
+**Configuration:**
+
+```bash
+# Via JSON config file (same format as Claude Desktop / Cursor)
+HC_MCP_CONFIG=/path/to/mcp_servers.json
+
+# Via env var (comma-separated: name|command|arg1|arg2 or name|http://url)
+HC_MCP_SERVERS="sqlite|npx|-y|@anthropic-ai/mcp-server-sqlite|db.sqlite,github|npx|-y|@anthropic-ai/mcp-server-github"
+```
+
+**mcp_servers.json format:**
+```json
+{
+  "sqlite": {
+    "command": "npx",
+    "args": ["-y", "@anthropic-ai/mcp-server-sqlite", "db.sqlite"]
+  },
+  "github": {
+    "command": "npx",
+    "args": ["-y", "@anthropic-ai/mcp-server-github"],
+    "env": {"GITHUB_TOKEN": "ghp_..."}
+  },
+  "my-api": {
+    "url": "http://localhost:3001/mcp"
+  }
+}
+```
+
+MCP tools are auto-registered with the `mcp_` prefix (e.g., `mcp_sqlite_query`, `mcp_github_search`). You can also connect to new MCP servers at runtime via the `mcp_connect` tool.
+
+### SSH Remote Backends
+
+Execute commands on remote hosts, upload/download files — all via system SSH (no Python deps needed). The command approval gate applies to remote commands too.
+
+```bash
+# Configure hosts via env var: name:user@host:port (comma-separated)
+HC_SSH_HOSTS="prod:deploy@10.0.1.5:22,staging:ubuntu@staging.example.com:22"
+
+# Default SSH key (optional — uses system default if not set)
+HC_SSH_KEY=~/.ssh/id_rsa
+
+# Or use a JSON config
+HC_SSH_CONFIG=/path/to/ssh_hosts.json
+```
+
+**ssh_hosts.json:**
+```json
+{
+  "prod": {"user": "deploy", "host": "10.0.1.5", "port": 22, "key": "~/.ssh/prod_key"},
+  "staging": {"user": "ubuntu", "host": "staging.example.com", "port": 22}
+}
+```
+
+**Agent can now:**
+```
+ssh_exec prod|df -h                    # Check disk on production
+ssh_exec staging|docker ps             # List containers on staging
+ssh_upload prod|./app.tar.gz|/opt/app/ # Deploy artifact
+ssh_download staging|/var/log/app.log|./staging.log  # Pull logs
+```
+
+### Terminal UI (TUI)
+
+HyperClaw includes a rich terminal interface with ANSI colors, panels, spinner animations, and formatted output — works on Linux, macOS, and Windows 10+.
+
+```bash
+HC_TUI=auto   # auto (detect terminal), on (force), off (plain text)
+```
+
+Features:
+- Colored banner with provider/tools info at startup
+- Status info display (provider, chain, voice, trading, swarm, SSH, MCP, trajectory)
+- Step-by-step display with thought/action/observation formatting
+- Animated spinner during LLM calls
+- Color-coded messages: user (cyan), agent (green), tools (yellow), errors (red)
+- Bordered panels for structured output
+- Auto-detects terminal capabilities, gracefully falls back to plain text
+
+### Research & Training (Trajectory Recording)
+
+Record full ReAct traces for LLM fine-tuning and research. Every step (thought, action, input, observation) is captured and can be exported in standard training formats.
+
+```bash
+# Enable recording
+HC_RECORD_TRAJECTORIES=on
+HC_TRAJECTORY_DIR=/path/to/output  # defaults to $WORKSPACE/trajectories
+
+# Or toggle at runtime via agent tool
+traj_record on
+```
+
+**Export formats:**
+
+| Format | Command | Use Case |
+|--------|---------|----------|
+| **OpenAI JSONL** | `traj_export openai` | Fine-tuning with OpenAI API |
+| **ShareGPT** | `traj_export sharegpt` | Training with Axolotl, LLaMA-Factory, etc. |
+
+**Batch trajectory generation:**
+```bash
+# Create a queries file (one query per line)
+echo "Analyze RELIANCE stock" > queries.txt
+echo "Write a Python web scraper" >> queries.txt
+echo "Explain kubernetes networking" >> queries.txt
+
+# Agent runs each query and records the full ReAct trace
+traj_batch queries.txt
+# → "Loaded 3 queries. Use these as tasks to generate training data."
+```
+
+**Output format (trajectories.jsonl):**
+```json
+{
+  "id": "traj_1703001234",
+  "timestamp": "2026-12-19T10:00:34",
+  "task_type": "code",
+  "query": "Write a Python web scraper",
+  "system_prompt": "You are agent-a...",
+  "steps": [
+    {"step": 1, "thought": "I need to write a scraper", "action": "python", "action_input": "import urllib...", "observation": "executed, no output"},
+    {"step": 2, "thought": "Let me test it", "action": "shell", "action_input": "python scraper.py", "observation": "Scraped 50 items"}
+  ],
+  "result": "Here is your web scraper...",
+  "total_steps": 3,
+  "success": true
+}
+```
+
+This enables training custom models on HyperClaw's own reasoning trajectories — a self-improving feedback loop.
 
 ### Self-Improving Skills
 
