@@ -21,7 +21,7 @@ ENV PYTHONUNBUFFERED=1 \
     AGENT_ID="unknown" \
     HC_DB_PATH="/data/queue.db" \
     OLLAMA_BASE_URL="http://172.17.0.1:11434" \
-    OLLAMA_MODEL="qwen3:8b" \
+    OLLAMA_MODEL="" \
     MAX_REACT_STEPS="10" \
     WORKSPACE="/workspace/agent"
 

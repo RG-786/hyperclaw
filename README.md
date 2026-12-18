@@ -121,13 +121,36 @@ Agents are defined in `config/teams.json`:
 }
 ```
 
-### AI Backend
+### AI Backend — Multi-Provider with Auto-Detection
 
-| Backend | Config | Notes |
-|---------|--------|-------|
-| **Ollama** (local) | `OLLAMA_BASE_URL`, `OLLAMA_MODEL` | Free, runs locally. Default: `qwen3:8b` |
+HyperClaw auto-detects your system (RAM, CPU, GPU) and picks the best LLM provider automatically. Set any API key and it just works.
 
-Runs entirely on your machine via Ollama with no API costs and no cloud dependency. Any Ollama model works — Qwen, Llama, DeepSeek, Phi, Gemma, Mistral, etc.
+**Provider fallback chain (tried in order):**
+
+| Priority | Provider | Config | Cost |
+|----------|----------|--------|------|
+| 1 | **Ollama** (local) | `OLLAMA_BASE_URL` | Free, auto-selects model by RAM |
+| 2 | **Groq** | `GROQ_API_KEY` | Free tier, no credit card |
+| 3 | **Google Gemini** | `GEMINI_API_KEY` | Free tier, no credit card |
+| 4 | **OpenRouter** | `OPENROUTER_API_KEY` | Free models available |
+| 5 | **Cohere** | `COHERE_API_KEY` | Free trial, no credit card |
+| 6 | **Cerebras** | `CEREBRAS_API_KEY` | Free tier, no credit card |
+| 7 | **SambaNova** | `SAMBANOVA_API_KEY` | Free tier |
+| 8 | **OVHcloud** | *(no key needed)* | Free, zero config |
+| 9 | **OpenAI** | `OPENAI_API_KEY` | Paid |
+| 10 | **Anthropic** | `ANTHROPIC_API_KEY` | Paid |
+
+**Auto model selection for Ollama (by RAM):**
+
+| RAM | Model | Quality |
+|-----|-------|---------|
+| 16GB+ or GPU | `qwen3:8b` | Excellent |
+| 8GB+ | `qwen3:4b` | Very good |
+| 4GB+ | `qwen3:1.7b` | Good |
+| 2GB+ | `qwen3:0.6b` | Basic |
+| <2GB | Skip Ollama, use cloud | — |
+
+**Runs anywhere:** Linux, macOS, Windows, Android (Termux). Zero external Python dependencies.
 
 ## Autonomous Agent (JARVIS Mode)
 
@@ -136,14 +159,18 @@ Each agent runs an autonomous **ReAct reasoning loop** — it thinks step-by-ste
 ### How It Works
 
 ```
+Boot → Detect system (RAM/CPU/GPU/OS) → Build provider chain → Pick best LLM
+
 Task arrives → Rule engine check → (fast path: direct tool execution)
-                                  → (thinking path: ReAct loop with LLM)
-                                  → (offline path: fallback response)
+                                  → (thinking path: ReAct loop via provider chain)
+                                  → (offline path: rule engine + retry when LLM available)
 ```
 
-1. **Rule engine** handles direct tasks (shell, file I/O, delegation) without LLM overhead
-2. **ReAct loop** thinks autonomously for complex tasks — up to 10 steps of Think → Act → Observe
-3. **Offline fallback** stores tasks when no LLM is available, retries when it comes back
+1. **System auto-detection** — detects RAM, CPU, GPU, OS, picks model and provider automatically
+2. **Provider chain** — tries Ollama → free APIs → paid APIs → falls through gracefully
+3. **Rule engine** handles direct tasks (shell, file I/O, delegation) without LLM overhead
+4. **ReAct loop** thinks autonomously for complex tasks — up to 10 steps of Think → Act → Observe
+5. **Proactive monitoring** — rechecks LLM availability every 60s, auto-switches when providers come online
 
 ### Built-in Tools (12)
 
