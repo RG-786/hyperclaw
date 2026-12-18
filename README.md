@@ -172,7 +172,7 @@ Task arrives → Rule engine check → (fast path: direct tool execution)
 4. **ReAct loop** thinks autonomously for complex tasks — up to 12 steps of Think → Act → Observe
 5. **Proactive monitoring** — rechecks LLM availability every 60s, auto-switches when providers come online
 
-### Built-in Tools (35)
+### Built-in Tools (40)
 
 | Tool | Description |
 |------|-------------|
@@ -211,6 +211,11 @@ Task arrives → Rule engine check → (fast path: direct tool execution)
 | `watchlist` | Manage stock watchlist |
 | `set_ta_config` | Change TA parameters at runtime |
 | `ta_config` | Show current TA configuration |
+| `swarm_parallel` | Run tasks in parallel across providers |
+| `swarm_consensus` | Same task on N providers, merge results |
+| `swarm_pipeline` | Sequential stages across providers |
+| `swarm_map` | Apply task to items in parallel (map-reduce) |
+| `swarm_status` | Show swarm providers and status |
 
 ### Voice I/O (Multi-Language)
 
@@ -386,6 +391,66 @@ export HC_STRATEGIES_FILE=/path/to/strategies.json
 Available indicators for custom strategies: `rsi`, `macd_hist`, `supertrend`, `ema_short`, `ema_mid`, `ema_long`, `vwap`, `bb_upper`, `bb_mid`, `bb_lower`, `atr`, `price`, `volume`, `avg_volume`, `support`, `resistance`, `52w_high`, `52w_low`, `open_eq_low`, `open_eq_high`, `vol_spike`, `candle`
 
 Trading works with zero external deps (uses Yahoo Finance direct API). Install `yfinance` for enhanced reliability.
+
+### Swarm Engine (Provider-Distributed Parallelism)
+
+HyperClaw can run multiple sub-tasks **simultaneously across different LLM providers** — no single provider hits rate limits, all tasks run in parallel, and results are merged automatically.
+
+**How it works:** If you have 5 providers configured (Groq + Cerebras + SambaNova + Gemini + OVHcloud), the swarm assigns each worker to a different provider. Zero extra cost per provider.
+
+**4 coordination patterns:**
+
+| Pattern | Use Case | Example |
+|---------|----------|---------|
+| **Parallel** | Independent tasks at once | `swarm_parallel` task1\|\|\|task2\|\|\|task3 |
+| **Consensus** | Same task × N, vote for accuracy | `swarm_consensus` 3\|Analyze RELIANCE |
+| **Pipeline** | Sequential stages, each refines | `swarm_pipeline` research\|\|\|analyze\|\|\|recommend |
+| **Map-Reduce** | Same task over many items, merge | `swarm_map` RELIANCE,TCS,INFY\|analyze {item}\|rank |
+
+```bash
+# Swarm config
+HC_SWARM_WORKERS=5     # max parallel workers
+HC_SWARM_STEPS=5       # max ReAct steps per worker
+HC_SWARM_TIMEOUT=120   # seconds before timeout
+```
+
+**Example — analyze 5 stocks in parallel:**
+```
+Agent thinks: "User wants to compare Nifty bank stocks. Let me analyze them in parallel."
+→ swarm_map HDFCBANK,ICICIBANK,KOTAKBANK,AXISBANK,SBIN|Run technical analysis on {item}|Rank by signal strength
+
+Worker 1 [Groq] → HDFCBANK analysis
+Worker 2 [Cerebras] → ICICIBANK analysis
+Worker 3 [SambaNova] → KOTAKBANK analysis
+Worker 4 [Gemini] → AXISBANK analysis
+Worker 5 [OVHcloud] → SBIN analysis
+
+All 5 complete simultaneously → merged ranking returned
+```
+
+### Additional LLM Providers
+
+Beyond Ollama and free cloud APIs, HyperClaw supports any OpenAI-compatible LLM:
+
+| Provider | Config | Speed |
+|----------|--------|-------|
+| **llama.cpp** (local) | `HC_LLAMACPP_URL=http://localhost:8080` | 2-3x Ollama |
+| **vLLM** (local, GPU) | `HC_VLLM_URL=http://localhost:8000 HC_VLLM_MODEL=meta-llama/...` | 10-24x Ollama |
+| **Any OpenAI-compatible** | `HC_EXTRA_PROVIDERS=name\|url\|key\|model` | Varies |
+
+```bash
+# llama.cpp server (run: llama-server -m model.gguf --port 8080)
+HC_LLAMACPP_URL=http://localhost:8080
+
+# vLLM server (run: vllm serve meta-llama/Llama-3.1-8B-Instruct)
+HC_VLLM_URL=http://localhost:8000
+HC_VLLM_MODEL=meta-llama/Llama-3.1-8B-Instruct
+
+# Any custom OpenAI-compatible endpoint (comma-separated for multiple)
+HC_EXTRA_PROVIDERS="LocalAI|http://localhost:8080/v1|no-key|my-model,Together|https://api.together.xyz/v1|tok_xxx|meta-llama/Llama-3-70b"
+```
+
+All providers work with the swarm — more providers = more parallel workers at zero extra cost.
 
 ### Self-Improving Skills
 

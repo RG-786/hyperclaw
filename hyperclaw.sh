@@ -892,6 +892,21 @@ TA_SR_WINDOW      = int(os.environ.get("HC_SR_WINDOW", "20"))       # support/re
 # Custom strategies file (JSON — user-defined rules like Open=Low, Open=High, candle patterns)
 HC_STRATEGIES_FILE = os.environ.get("HC_STRATEGIES_FILE", "")
 
+# Swarm config
+HC_SWARM_WORKERS   = int(os.environ.get("HC_SWARM_WORKERS", "5"))
+HC_SWARM_STEPS     = int(os.environ.get("HC_SWARM_STEPS", "5"))   # max ReAct steps per worker
+HC_SWARM_TIMEOUT   = int(os.environ.get("HC_SWARM_TIMEOUT", "120"))
+
+# Extra LLM providers (any OpenAI-compatible endpoint)
+# Format: name|base_url|api_key|model  (comma-separated for multiple)
+HC_EXTRA_PROVIDERS = os.environ.get("HC_EXTRA_PROVIDERS", "")
+# llama.cpp server endpoint (if running llama-server or llama-cpp-python)
+HC_LLAMACPP_URL    = os.environ.get("HC_LLAMACPP_URL", "")     # e.g. http://localhost:8080
+HC_LLAMACPP_MODEL  = os.environ.get("HC_LLAMACPP_MODEL", "")   # optional model name
+# vLLM server endpoint
+HC_VLLM_URL        = os.environ.get("HC_VLLM_URL", "")         # e.g. http://localhost:8000
+HC_VLLM_MODEL      = os.environ.get("HC_VLLM_MODEL", "")       # e.g. meta-llama/Llama-3.1-8B-Instruct
+
 running = True
 
 def signal_handler(sig, frame):
@@ -1985,7 +2000,207 @@ class TradingEngine:
         src = "yfinance" if self.has_yfinance else "Yahoo direct"
         bkr = HC_BROKER if HC_BROKER != "paper" and HC_BROKER_KEY else "paper"
         brokers = ", ".join(self._brokers.keys()) if self._brokers else "none"
-        return f"Data: {src} | Broker: {bkr} | SDKs: {brokers} | Capital: ₹{HC_PAPER_CAPITAL:,.0f}"
+        return f"Data: {src} | Broker: {bkr} | SDKs: {brokers} | Capital: INR {HC_PAPER_CAPITAL:,.0f}"
+
+
+# ═══ SWARM ENGINE (Provider-Distributed Parallel Processing) ═════════════════
+
+class SwarmEngine:
+    """Distribute sub-tasks across multiple LLM providers in parallel.
+
+    Each worker uses a DIFFERENT provider, so no single provider hits rate limits.
+    Supports: parallel, consensus, pipeline, map-reduce patterns.
+    """
+
+    def __init__(self, chain, tools, agent_id):
+        self.chain = chain
+        self.tools = tools
+        self.agent_id = agent_id
+        self.max_workers = HC_SWARM_WORKERS
+        self.max_steps = HC_SWARM_STEPS
+        self.timeout = HC_SWARM_TIMEOUT
+
+    def _get_providers(self):
+        """Get all available providers (not just the active one)."""
+        return [p for p in self.chain.providers if p]
+
+    def _worker_generate(self, provider, prompt, system=None):
+        """Single worker: call a specific provider."""
+        try:
+            return provider.generate(prompt, system=system)
+        except Exception as e:
+            return f"[Worker error: {e}]"
+
+    def _worker_react(self, provider, task, system_prompt):
+        """Single worker: run a mini ReAct loop on a specific provider."""
+        history = f"Task: {task}"
+        tool_names = self.tools.names()
+        for step in range(1, self.max_steps + 1):
+            prompt = f"{history}\n\nStep {step}:"
+            raw = self._worker_generate(provider, prompt, system_prompt)
+            if not raw:
+                return f"[Worker {provider.name}: no response at step {step}]"
+            history += f"\n\nStep {step}: {raw}"
+            # Parse action
+            try:
+                parsed = json.loads(raw) if "{" in raw else None
+                if parsed and parsed.get("action") == "finish":
+                    return parsed.get("action_input", raw)
+                if parsed and "action" in parsed:
+                    action = parsed["action"]
+                    action_input = parsed.get("action_input", "")
+                    if action in tool_names:
+                        result = self.tools.execute(action, action_input)
+                        history += f"\nObservation: {str(result)[:1000]}"
+                    else:
+                        history += f"\nObservation: Unknown tool '{action}'"
+            except (json.JSONDecodeError, TypeError):
+                if step == self.max_steps:
+                    return raw
+        return history.split("Observation:")[-1].strip() if "Observation:" in history else history[-500:]
+
+    def _make_system_prompt(self):
+        """Shorter system prompt for swarm workers."""
+        tool_desc = "\n".join(f"  {n}: {d}" for n, d in self.tools.describe())
+        return f"""You are a swarm worker agent. Complete your assigned task efficiently.
+
+TOOLS:
+{tool_desc}
+
+Reply with one JSON object per step:
+{{"thought":"reasoning","action":"tool_name","action_input":"input"}}
+Use "finish" action when done: {{"thought":"done","action":"finish","action_input":"your answer"}}"""
+
+    def parallel(self, tasks):
+        """Run multiple independent tasks in parallel, each on a different provider.
+        Returns list of (provider_name, task, result) tuples."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        providers = self._get_providers()
+        if not providers:
+            return [(None, t, "No providers available") for t in tasks]
+
+        system = self._make_system_prompt()
+        results = [None] * len(tasks)
+        futures = {}
+
+        with ThreadPoolExecutor(max_workers=min(len(tasks), self.max_workers)) as pool:
+            for i, task in enumerate(tasks):
+                provider = providers[i % len(providers)]
+                f = pool.submit(self._worker_react, provider, task, system)
+                futures[f] = (i, provider.name, task)
+
+            for f in as_completed(futures, timeout=self.timeout):
+                i, pname, task = futures[f]
+                try:
+                    results[i] = (pname, task, f.result())
+                except Exception as e:
+                    results[i] = (pname, task, f"[Error: {e}]")
+
+        return [r for r in results if r]
+
+    def consensus(self, task, n=3):
+        """Run the same task on N different providers, return majority/best result."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        providers = self._get_providers()
+        if not providers:
+            return "No providers available", []
+
+        n = min(n, len(providers), self.max_workers)
+        system = self._make_system_prompt()
+        responses = []
+
+        with ThreadPoolExecutor(max_workers=n) as pool:
+            futures = {}
+            for i in range(n):
+                p = providers[i % len(providers)]
+                f = pool.submit(self._worker_react, p, task, system)
+                futures[f] = p.name
+
+            for f in as_completed(futures, timeout=self.timeout):
+                try:
+                    responses.append({"provider": futures[f], "result": f.result()})
+                except Exception as e:
+                    responses.append({"provider": futures[f], "result": f"[Error: {e}]"})
+
+        # Simple consensus: use the LLM to pick the best answer
+        if len(responses) >= 2 and self.chain.is_available():
+            summaries = "\n\n".join(f"Worker {i+1} ({r['provider']}):\n{r['result'][:500]}"
+                                     for i, r in enumerate(responses))
+            merge_prompt = f"""You received {len(responses)} answers to: "{task}"
+
+{summaries}
+
+Synthesize the best answer. If they agree, confirm the consensus. If they disagree, pick the most accurate one and explain why. Be concise."""
+            merged = self.chain.generate(merge_prompt, system="You are a consensus merger. Be concise and accurate.")
+            return merged, responses
+        elif responses:
+            return responses[0]["result"], responses
+        return "No results", []
+
+    def pipeline(self, task, stages):
+        """Run task through sequential stages, each refining the previous output.
+        stages: list of stage descriptions (strings).
+        Each stage gets the previous stage's output as context."""
+        providers = self._get_providers()
+        if not providers:
+            return "No providers available"
+
+        system = self._make_system_prompt()
+        context = task
+        stage_results = []
+
+        for i, stage in enumerate(stages):
+            provider = providers[i % len(providers)]
+            prompt = f"Previous context:\n{context}\n\nYour stage: {stage}\n\nBuild on the previous context and complete your stage."
+            result = self._worker_react(provider, prompt, system)
+            stage_results.append({"stage": stage, "provider": provider.name, "result": result})
+            context = result
+
+        return context, stage_results
+
+    def map_reduce(self, items, map_task, reduce_task=""):
+        """Apply map_task to each item in parallel, then reduce/merge results.
+        items: list of strings to process
+        map_task: template with {item} placeholder
+        reduce_task: how to merge (default: summarize)"""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        providers = self._get_providers()
+        if not providers:
+            return "No providers available"
+
+        system = self._make_system_prompt()
+        mapped = [None] * len(items)
+
+        with ThreadPoolExecutor(max_workers=min(len(items), self.max_workers)) as pool:
+            futures = {}
+            for i, item in enumerate(items):
+                p = providers[i % len(providers)]
+                task_text = map_task.replace("{item}", str(item))
+                f = pool.submit(self._worker_react, p, task_text, system)
+                futures[f] = (i, item, p.name)
+
+            for f in as_completed(futures, timeout=self.timeout):
+                i, item, pname = futures[f]
+                try:
+                    mapped[i] = {"item": item, "provider": pname, "result": f.result()}
+                except Exception as e:
+                    mapped[i] = {"item": item, "provider": pname, "result": f"[Error: {e}]"}
+
+        mapped = [m for m in mapped if m]
+
+        # Reduce phase
+        if reduce_task and self.chain.is_available():
+            all_results = "\n\n".join(f"{m['item']}:\n{m['result'][:500]}" for m in mapped)
+            reduce_prompt = f"{reduce_task}\n\nResults:\n{all_results}"
+            reduced = self.chain.generate(reduce_prompt,
+                system="You are a data merger. Synthesize the results concisely and accurately.")
+            return reduced, mapped
+        return mapped
+
+    def status(self):
+        providers = self._get_providers()
+        names = [p.name for p in providers]
+        return f"Workers: {min(len(providers), self.max_workers)}/{self.max_workers} | Providers: {', '.join(names[:8])}"
 
 
 # ═══ SYSTEM DETECTION ════════════════════════════════════════════════════════
@@ -2169,6 +2384,74 @@ ZERO_CONFIG_PROVIDERS = [
 ]
 
 
+class LlamaCppProvider:
+    """llama.cpp server (llama-server / llama-cpp-python). OpenAI-compatible."""
+    def __init__(self, base_url, model=""):
+        self.name = f"llama.cpp ({model or 'local'})"
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+
+    def generate(self, prompt, system=None):
+        msgs = []
+        if system: msgs.append({"role": "system", "content": system})
+        msgs.append({"role": "user", "content": prompt})
+        body = json.dumps({"messages": msgs, "temperature": 0.4, "max_tokens": 1024,
+                           **({"model": self.model} if self.model else {})}).encode()
+        # llama.cpp server: /v1/chat/completions (OpenAI compat) or /completion
+        for endpoint in ["/v1/chat/completions", "/chat/completions"]:
+            try:
+                req = urllib.request.Request(f"{self.base_url}{endpoint}",
+                    data=body, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=300) as resp:
+                    return json.loads(resp.read())["choices"][0]["message"]["content"]
+            except Exception:
+                continue
+        # Fallback: /completion endpoint (raw llama.cpp)
+        body2 = json.dumps({"prompt": f"{system or ''}\n\n{prompt}", "n_predict": 1024,
+                            "temperature": 0.4}).encode()
+        req = urllib.request.Request(f"{self.base_url}/completion",
+            data=body2, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return json.loads(resp.read()).get("content", "")
+
+    def test(self):
+        try:
+            req = urllib.request.Request(f"{self.base_url}/health")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status == 200
+        except Exception:
+            try: return bool(self.generate("Reply: OK"))
+            except Exception: return False
+
+
+class VLLMProvider:
+    """vLLM server. OpenAI-compatible API."""
+    def __init__(self, base_url, model):
+        self.name = f"vLLM ({model})"
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+
+    def generate(self, prompt, system=None):
+        msgs = []
+        if system: msgs.append({"role": "system", "content": system})
+        msgs.append({"role": "user", "content": prompt})
+        body = json.dumps({"model": self.model, "messages": msgs,
+                           "temperature": 0.4, "max_tokens": 1024}).encode()
+        req = urllib.request.Request(f"{self.base_url}/v1/chat/completions",
+            data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return json.loads(resp.read())["choices"][0]["message"]["content"]
+
+    def test(self):
+        try:
+            req = urllib.request.Request(f"{self.base_url}/health")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status == 200
+        except Exception:
+            try: return bool(self.generate("Reply: OK"))
+            except Exception: return False
+
+
 def auto_configure(sys_info):
     providers = []
     if sys_info["has_ollama"]:
@@ -2186,6 +2469,22 @@ def auto_configure(sys_info):
         if key: providers.append(OpenAICompatProvider(name, base_url, key, model))
     for name, base_url, model in ZERO_CONFIG_PROVIDERS:
         providers.append(OpenAICompatProvider(name, base_url, None, model))
+    # llama.cpp direct server
+    if HC_LLAMACPP_URL:
+        providers.insert(1, LlamaCppProvider(HC_LLAMACPP_URL, HC_LLAMACPP_MODEL))
+    # vLLM server
+    if HC_VLLM_URL and HC_VLLM_MODEL:
+        providers.insert(1, VLLMProvider(HC_VLLM_URL, HC_VLLM_MODEL))
+    # User-defined extra providers (any OpenAI-compatible endpoint)
+    if HC_EXTRA_PROVIDERS:
+        for entry in HC_EXTRA_PROVIDERS.split(","):
+            parts = entry.strip().split("|")
+            if len(parts) >= 3:
+                name = parts[0].strip()
+                url = parts[1].strip()
+                key = parts[2].strip() if parts[2].strip() else None
+                model = parts[3].strip() if len(parts) > 3 else "default"
+                providers.append(OpenAICompatProvider(name, url, key, model))
     oai = os.environ.get("OPENAI_API_KEY", "")
     if oai: providers.append(OpenAICompatProvider("OpenAI", "https://api.openai.com/v1", oai, "gpt-4o-mini"))
     ant = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -2914,6 +3213,7 @@ class AutonomousAgent:
         self.tools = build_tools(conn, self.memory, self.skills, self.scheduler, self.trading)
         self.rules = RuleEngine()
         self.chain = None
+        self.swarm = None
         self.role = config.get("role", "general")
         self.voice = VoiceEngine() if VOICE_ENABLED != "off" else None
 
@@ -2927,19 +3227,104 @@ class AutonomousAgent:
         has_llm = self.chain.is_available()
         mode = "AUTONOMOUS" if has_llm else "OFFLINE"
 
+        # Initialize swarm with the provider chain
+        self.swarm = SwarmEngine(self.chain, self.tools, self.agent_id)
+        # Register swarm tools now that chain is available
+        self._register_swarm_tools()
+
         print(f"[{self.agent_id}] Role: {self.role} | Mode: {mode}", flush=True)
         print(f"[{self.agent_id}] Provider: {self.chain.active_name()}", flush=True)
         print(f"[{self.agent_id}] Chain: {' → '.join(self.chain.provider_names())}", flush=True)
         voice_status = self.voice.status() if self.voice and self.voice.available else "off"
         trade_status = self.trading.status() if self.trading else "off"
+        swarm_status = self.swarm.status() if self.swarm else "off"
         print(f"[{self.agent_id}] Tools: {len(self.tools.names())} | "
               f"Skills: {len(self.skills.list_all())} | "
               f"FTS: {'yes' if self.memory.has_fts else 'no'} | "
               f"Voice: {voice_status}", flush=True)
         print(f"[{self.agent_id}] Trading: {trade_status}", flush=True)
+        print(f"[{self.agent_id}] Swarm: {swarm_status}", flush=True)
 
         self.memory.remember("_boot", datetime.now().isoformat())
         self.memory.remember("_mode", mode)
+
+    def _register_swarm_tools(self):
+        """Register swarm tools (needs chain to be initialized first)."""
+        swarm = self.swarm
+        if not swarm: return
+
+        def tool_swarm_parallel(cmd):
+            """Run multiple tasks in parallel across providers. Input: task1|||task2|||task3"""
+            tasks = [t.strip() for t in cmd.split("|||") if t.strip()]
+            if not tasks: return "Format: task1|||task2|||task3"
+            results = swarm.parallel(tasks)
+            lines = [f"═══ Swarm Parallel ({len(results)} tasks) ═══"]
+            for pname, task, result in results:
+                lines.append(f"\n── [{pname}] {task[:60]} ──")
+                lines.append(str(result)[:800])
+            return "\n".join(lines)
+
+        def tool_swarm_consensus(cmd):
+            """Run same task on N providers and merge for accuracy. Input: N|task (e.g. 3|Analyze RELIANCE)"""
+            parts = cmd.split("|", 1)
+            try: n = int(parts[0].strip())
+            except (ValueError, IndexError): n = 3
+            task = parts[1].strip() if len(parts) > 1 else parts[0].strip()
+            merged, responses = swarm.consensus(task, n)
+            lines = [f"═══ Swarm Consensus ({len(responses)} workers) ═══"]
+            for i, r in enumerate(responses):
+                lines.append(f"\n── Worker {i+1} [{r['provider']}] ──")
+                lines.append(str(r['result'])[:400])
+            lines.append(f"\n═══ Merged Result ═══\n{merged}")
+            return "\n".join(lines)
+
+        def tool_swarm_pipeline(cmd):
+            """Run task through sequential stages. Input: task|||stage1|||stage2|||stage3"""
+            parts = [p.strip() for p in cmd.split("|||") if p.strip()]
+            if len(parts) < 2: return "Format: initial_task|||stage1|||stage2|||..."
+            task = parts[0]
+            stages = parts[1:]
+            final, stage_results = swarm.pipeline(task, stages)
+            lines = [f"═══ Swarm Pipeline ({len(stages)} stages) ═══"]
+            for sr in stage_results:
+                lines.append(f"\n── Stage: {sr['stage']} [{sr['provider']}] ──")
+                lines.append(str(sr['result'])[:600])
+            lines.append(f"\n═══ Final Result ═══\n{final}")
+            return "\n".join(lines)
+
+        def tool_swarm_map(cmd):
+            """Apply same task to multiple items in parallel. Input: item1,item2,item3|task template with {item}[|reduce instruction]"""
+            parts = cmd.split("|", 2)
+            if len(parts) < 2: return "Format: item1,item2,...|task with {item}[|reduce instruction]"
+            items = [i.strip() for i in parts[0].split(",") if i.strip()]
+            map_task = parts[1].strip()
+            reduce_task = parts[2].strip() if len(parts) > 2 else "Summarize and rank the results"
+            result = swarm.map_reduce(items, map_task, reduce_task)
+            if isinstance(result, tuple):
+                reduced, mapped = result
+                lines = [f"═══ Swarm Map-Reduce ({len(mapped)} items) ═══"]
+                for m in mapped:
+                    lines.append(f"\n── {m['item']} [{m['provider']}] ──")
+                    lines.append(str(m['result'])[:400])
+                lines.append(f"\n═══ Reduced ═══\n{reduced}")
+                return "\n".join(lines)
+            return str(result)
+
+        def tool_swarm_status(_):
+            """Show swarm status: available providers and worker count."""
+            providers = swarm._get_providers()
+            lines = [f"Swarm: {swarm.status()}",
+                     f"Max workers: {swarm.max_workers} | Steps/worker: {swarm.max_steps} | Timeout: {swarm.timeout}s",
+                     f"\nAvailable providers ({len(providers)}):"]
+            for i, p in enumerate(providers):
+                lines.append(f"  {i+1}. {p.name}")
+            return "\n".join(lines)
+
+        self.tools.register("swarm_parallel",  "Run tasks in parallel across providers. Input: task1|||task2|||task3", tool_swarm_parallel)
+        self.tools.register("swarm_consensus", "Same task on N providers, merge results. Input: N|task", tool_swarm_consensus)
+        self.tools.register("swarm_pipeline",  "Sequential stages across providers. Input: task|||stage1|||stage2", tool_swarm_pipeline)
+        self.tools.register("swarm_map",       "Apply task to items in parallel. Input: items|task with {item}|reduce", tool_swarm_map)
+        self.tools.register("swarm_status",    "Show swarm providers and status", tool_swarm_status)
 
     def process(self, task_type, payload):
         if self.rules.can_handle(task_type, payload):
@@ -2997,6 +3382,17 @@ TRADING: {self.trading.status()}
   - Indian market (NSE): hours 9:15-15:30 IST, symbols like RELIANCE, TCS, INFY
 """
 
+        swarm_hint = ""
+        if self.swarm:
+            swarm_hint = f"""
+SWARM: {self.swarm.status()}
+  - swarm_parallel: run independent tasks simultaneously (task1|||task2|||task3)
+  - swarm_consensus: same task on multiple providers for accuracy (3|analyze X)
+  - swarm_pipeline: sequential stages (research|||analyze|||recommend)
+  - swarm_map: same task across items (RELIANCE,TCS,INFY|analyze {{item}}|rank results)
+  - Use swarm for complex/multi-part tasks. Use single tools for simple tasks.
+"""
+
         system = f"""You are {self.agent_id}, an autonomous AI agent in the HyperClaw system.
 Role: {self.role}
 
@@ -3008,7 +3404,7 @@ MEMORIES:
 
 LEARNED SKILLS:
 {skill_lines or '  (none yet)'}
-{voice_hint}{trade_hint}
+{voice_hint}{trade_hint}{swarm_hint}
 Reply with one JSON object per step:
 {{"thought":"reasoning","action":"tool_name","action_input":"input"}}
 Use "finish" action when done. After complex multi-step tasks, consider using create_skill to save reusable skills."""
