@@ -169,29 +169,59 @@ Task arrives → Rule engine check → (fast path: direct tool execution)
 1. **System auto-detection** — detects RAM, CPU, GPU, OS, picks model and provider automatically
 2. **Provider chain** — tries Ollama → free APIs → paid APIs → falls through gracefully
 3. **Rule engine** handles direct tasks (shell, file I/O, delegation) without LLM overhead
-4. **ReAct loop** thinks autonomously for complex tasks — up to 10 steps of Think → Act → Observe
+4. **ReAct loop** thinks autonomously for complex tasks — up to 12 steps of Think → Act → Observe
 5. **Proactive monitoring** — rechecks LLM availability every 60s, auto-switches when providers come online
 
-### Built-in Tools (12)
+### Built-in Tools (21)
 
 | Tool | Description |
 |------|-------------|
-| `shell` | Execute shell commands |
+| `shell` | Execute shell commands (dangerous commands auto-blocked) |
 | `read_file` | Read file contents |
 | `write_file` | Write to files |
-| `python` | Execute Python code |
+| `python` | Execute Python code (dangerous code auto-blocked) |
 | `http_get` | Make HTTP requests |
+| `web_search` | Search the web via DuckDuckGo (no API key) |
+| `find_files` | Glob-based file search |
+| `grep` | Search file contents by pattern |
 | `remember` | Save to persistent memory |
 | `recall` | Recall a memory by key |
 | `recall_all` | List all memories |
+| `search_history` | FTS5 full-text search over past tasks |
+| `create_skill` | Save a learned skill for reuse |
+| `list_skills` | Show all learned skills |
+| `schedule` | Schedule a recurring task |
+| `list_schedules` | Show scheduled tasks |
+| `cancel_schedule` | Cancel a scheduled task |
 | `delegate` | Send task to another agent |
 | `list_agents` | Show all agents and status |
 | `list_queue` | Show recent queue messages |
 | `finish` | Return final answer |
 
-### Persistent Memory
+### Self-Improving Skills
 
-Agents remember across tasks and restarts. Memory is SQLite-backed and scoped per agent.
+Agents **learn from experience**. After completing a complex multi-step task (3+ steps), the agent automatically saves the action sequence as a reusable skill. Next time a similar task arrives, it replays the skill instead of reasoning from scratch — faster and more reliable. Skills track usage count and success rate, improving over time.
+
+### FTS5 Full-Text Search
+
+All task history is indexed with SQLite FTS5. Agents can search their own past work with natural language queries — finding relevant previous tasks, results, and solutions across sessions.
+
+### Command Approval Gate
+
+Dangerous commands are automatically blocked before execution:
+- Destructive: `rm -rf /`, `mkfs`, `dd if=`, `DROP TABLE`
+- System: `shutdown`, `reboot`, `chmod 777 /`
+- Injection: `curl | sh`, `eval(input())`
+
+### Scheduled Tasks
+
+Agents can schedule recurring jobs with natural language intervals:
+- `schedule|health-check|shell|ping google.com|5m` — every 5 minutes
+- `schedule|backup|shell|tar czf backup.tar.gz /data|1d` — daily
+
+### Context Compression
+
+When the ReAct reasoning history gets too long, the agent automatically compresses it using the LLM — summarizing old steps while keeping key facts and results. This prevents context overflow during complex multi-step tasks.
 
 ### Proactive Monitoring
 
@@ -199,6 +229,7 @@ Every 60 seconds, agents automatically:
 - Recheck LLM availability (auto-switch from offline to autonomous mode)
 - Reset stale tasks stuck in "processing" for >5 minutes
 - Auto-retry failed tasks (up to 3 retries)
+- Run scheduled tasks that are due
 
 ## Task Types
 
