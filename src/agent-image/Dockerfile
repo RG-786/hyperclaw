@@ -2,11 +2,16 @@ FROM python:3.12-slim
 
 LABEL maintainer="HyperClaw" \
       description="NanoClaw isolated agent container — JARVIS Mode" \
-      version="2.0"
+      version="4.0"
+
+ARG ENABLE_VOICE=false
 
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
       sqlite3 curl ca-certificates && \
+    if [ "$ENABLE_VOICE" = "true" ]; then \
+      apt-get install -y --no-install-recommends alsa-utils ffmpeg; \
+    fi && \
     rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -u 1001 -s /bin/bash agent
@@ -16,6 +21,10 @@ USER agent
 
 COPY --chown=agent:agent agent_runner.py /workspace/agent_runner.py
 
+RUN if [ "$ENABLE_VOICE" = "true" ]; then \
+      pip install --no-cache-dir faster-whisper edge-tts; \
+    fi
+
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     AGENT_ID="unknown" \
@@ -23,6 +32,9 @@ ENV PYTHONUNBUFFERED=1 \
     OLLAMA_BASE_URL="http://172.17.0.1:11434" \
     OLLAMA_MODEL="" \
     MAX_REACT_STEPS="10" \
-    WORKSPACE="/workspace/agent"
+    WORKSPACE="/workspace/agent" \
+    HC_VOICE="auto" \
+    HC_VOICE_LANG="auto" \
+    HC_WHISPER_MODEL="base"
 
 ENTRYPOINT ["python", "-u", "/workspace/agent_runner.py"]

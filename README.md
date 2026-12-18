@@ -2,7 +2,7 @@
 
 **Autonomous multi-agent AI orchestration for minimal hardware.**
 
-A self-thinking agent system that runs a full multi-agent AI stack on a 1-core, 1GB RAM VPS. Agents think autonomously using a ReAct reasoning loop, use tools, persist memory, and delegate to each other — all running locally via Ollama with zero cloud dependency.
+A self-thinking agent system that runs a full multi-agent AI stack on a 1-core, 1GB RAM VPS. Agents think autonomously using a ReAct reasoning loop, use tools, persist memory, and delegate to each other — with multi-language voice I/O (JARVIS-style), multi-provider LLM support, and zero cloud dependency.
 
 ```
  ┌──────────────────────────────────────────────────────────────┐
@@ -172,7 +172,7 @@ Task arrives → Rule engine check → (fast path: direct tool execution)
 4. **ReAct loop** thinks autonomously for complex tasks — up to 12 steps of Think → Act → Observe
 5. **Proactive monitoring** — rechecks LLM availability every 60s, auto-switches when providers come online
 
-### Built-in Tools (21)
+### Built-in Tools (23)
 
 | Tool | Description |
 |------|-------------|
@@ -197,6 +197,46 @@ Task arrives → Rule engine check → (fast path: direct tool execution)
 | `list_agents` | Show all agents and status |
 | `list_queue` | Show recent queue messages |
 | `finish` | Return final answer |
+| `voice_respond` | Speak text aloud via TTS |
+| `set_voice_lang` | Set TTS output language |
+
+### Voice I/O (Multi-Language)
+
+Talk to HyperClaw like JARVIS — in Tamil, Malayalam, Telugu, Kannada, Hindi, English, and 90+ more languages.
+
+**Speech-to-Text:** [faster-whisper](https://github.com/SYSTRAN/faster-whisper) — offline, runs on CPU or GPU, auto-detects language from speech.
+
+**Text-to-Speech:** [edge-tts](https://github.com/rany2/edge-tts) — neural voices, all major Indian languages, free.
+
+| Language | STT | TTS Voice |
+|----------|-----|-----------|
+| Tamil | ta | ta-IN-PallaviNeural |
+| Malayalam | ml | ml-IN-SobhanaNeural |
+| Telugu | te | te-IN-ShrutiNeural |
+| Kannada | kn | kn-IN-SapnaNeural |
+| Hindi | hi | hi-IN-SwaraNeural |
+| English | en | en-IN-NeerjaNeural |
+| Marathi | mr | mr-IN-AarohiNeural |
+| Bengali | bn | bn-IN-TanishaaNeural |
+| Gujarati | gu | gu-IN-DhwaniNeural |
+| Punjabi | pa | pa-IN-GurpreetNeural |
+| Urdu | ur | ur-PK-UzmaNeural |
+| + 90 more | auto | — |
+
+```bash
+# Install voice support (optional — agent runs text-only without these)
+pip install faster-whisper edge-tts
+
+# Environment variables
+HC_VOICE=auto          # auto, on, off
+HC_VOICE_LANG=auto     # auto-detect, or: ta, ml, te, kn, hi, en
+HC_WHISPER_MODEL=base  # tiny, base, small, medium, large
+
+# Docker with voice enabled
+docker build --build-arg ENABLE_VOICE=true -t hyperclaw-voice .
+```
+
+Voice is fully optional — if `faster-whisper` or `edge-tts` aren't installed, the agent silently runs in text-only mode with zero errors.
 
 ### Self-Improving Skills
 

@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 """
-HyperClaw Autonomous Agent — JARVIS Mode v3
-Multi-provider, auto-detecting, self-improving, runs-anywhere autonomous agent.
+HyperClaw Autonomous Agent — JARVIS Mode v4
+Multi-provider, auto-detecting, self-improving, voice-enabled, runs-anywhere.
 
 Features:
+  - Voice I/O: speak commands in any language, agent responds in same language
+    (Tamil, Malayalam, Telugu, Kannada, Hindi, English + 90 more via Whisper + edge-tts)
   - Multi-provider fallback (Ollama → free APIs → paid APIs → offline)
   - System auto-detection (RAM/CPU/GPU/OS → auto-picks model)
   - Self-improving skills (learns tools from experience)
   - FTS5 full-text conversation search
   - Command approval gate (blocks dangerous commands)
-  - Scheduled tasks (cron-like recurring jobs)
+  - Scheduled tasks (full cron expression support)
   - Context compression (summarizes long histories)
   - 21 built-in tools
   - Rule engine offline fallback
 
-Runs on: Linux, macOS, Windows, Android (Termux) — any device with Python 3.8+
-Zero external dependencies — pure Python stdlib.
+Voice deps (optional): pip install faster-whisper edge-tts
+Core: zero external dependencies — pure Python stdlib.
 """
 import os
 import sys
@@ -44,6 +46,10 @@ OLLAMA_MDL = os.environ.get("OLLAMA_MODEL",    "")
 MAX_STEPS  = int(os.environ.get("MAX_REACT_STEPS", "12"))
 WORKSPACE  = os.environ.get("WORKSPACE",       "/workspace/agent")
 
+VOICE_ENABLED = os.environ.get("HC_VOICE", "auto")  # auto, on, off
+VOICE_LANG    = os.environ.get("HC_VOICE_LANG", "auto")  # auto-detect, or: ta, ml, te, kn, hi, en
+VOICE_MODEL   = os.environ.get("HC_WHISPER_MODEL", "base")  # tiny, base, small, medium, large
+
 running = True
 
 def signal_handler(sig, frame):
@@ -52,6 +58,248 @@ def signal_handler(sig, frame):
 
 signal.signal(signal.SIGTERM, signal_handler)
 signal.signal(signal.SIGINT,  signal_handler)
+
+
+# ═══ VOICE ENGINE (Optional — requires: pip install faster-whisper edge-tts) ═
+
+# Language → edge-tts voice mapping (neural voices, natural sounding)
+VOICE_MAP = {
+    "ta": "ta-IN-PallaviNeural",    "tamil":     "ta-IN-PallaviNeural",
+    "ml": "ml-IN-SobhanaNeural",    "malayalam": "ml-IN-SobhanaNeural",
+    "te": "te-IN-ShrutiNeural",     "telugu":    "te-IN-ShrutiNeural",
+    "kn": "kn-IN-SapnaNeural",      "kannada":   "kn-IN-SapnaNeural",
+    "hi": "hi-IN-SwaraNeural",      "hindi":     "hi-IN-SwaraNeural",
+    "en": "en-IN-NeerjaNeural",     "english":   "en-IN-NeerjaNeural",
+    "mr": "mr-IN-AarohiNeural",     "marathi":   "mr-IN-AarohiNeural",
+    "bn": "bn-IN-TanishaaNeural",   "bengali":   "bn-IN-TanishaaNeural",
+    "gu": "gu-IN-DhwaniNeural",     "gujarati":  "gu-IN-DhwaniNeural",
+    "pa": "pa-IN-GurpreetNeural",   "punjabi":   "pa-IN-GurpreetNeural",
+    "ur": "ur-PK-UzmaNeural",       "urdu":      "ur-PK-UzmaNeural",
+    "es": "es-ES-ElviraNeural",     "fr": "fr-FR-DeniseNeural",
+    "de": "de-DE-KatjaNeural",      "ja": "ja-JP-NanamiNeural",
+    "ko": "ko-KR-SunHiNeural",      "zh": "zh-CN-XiaoxiaoNeural",
+    "ar": "ar-SA-ZariyahNeural",    "pt": "pt-BR-FranciscaNeural",
+}
+
+# Whisper language codes for auto-detection override
+WHISPER_LANG_MAP = {
+    "tamil": "ta", "malayalam": "ml", "telugu": "te", "kannada": "kn",
+    "hindi": "hi", "english": "en", "marathi": "mr", "bengali": "bn",
+    "gujarati": "gu", "punjabi": "pa", "urdu": "ur",
+}
+
+
+class VoiceEngine:
+    """Multi-language voice I/O. Gracefully disabled if deps not installed."""
+
+    def __init__(self):
+        self.has_stt = False
+        self.has_tts = False
+        self.whisper_model = None
+        self._whisper_cls = None
+        self.detected_lang = None
+        self._init_stt()
+        self._init_tts()
+
+    def _init_stt(self):
+        try:
+            from faster_whisper import WhisperModel
+            self._whisper_cls = WhisperModel
+            self.has_stt = True
+        except ImportError:
+            pass
+
+    def _load_whisper(self):
+        """Lazy-load the Whisper model on first use (needs _has_gpu from system detection)."""
+        if self.whisper_model or not self._whisper_cls:
+            return
+        try:
+            gpu = _has_gpu() if callable(globals().get("_has_gpu")) else False
+            device = "cuda" if gpu else "cpu"
+            compute = "float16" if gpu else "int8"
+            self.whisper_model = self._whisper_cls(VOICE_MODEL, device=device, compute_type=compute)
+        except Exception as e:
+            print(f"[Voice] Whisper load error: {e}", flush=True)
+            self.has_stt = False
+
+    def _init_tts(self):
+        try:
+            import edge_tts
+            self._edge_tts = edge_tts
+            self.has_tts = True
+        except ImportError:
+            # Fallback: try OS-native TTS
+            self.has_tts = self._has_native_tts()
+            self._edge_tts = None
+
+    def _has_native_tts(self):
+        for cmd in [["espeak", "--version"], ["say", "-v", "?"]]:
+            try:
+                if subprocess.run(cmd, capture_output=True, timeout=3).returncode == 0:
+                    return True
+            except Exception: pass
+        # Windows PowerShell SAPI
+        try:
+            r = subprocess.run(["powershell", "-Command",
+                "Add-Type -AssemblyName System.Speech; 'ok'"],
+                capture_output=True, text=True, timeout=5)
+            if r.returncode == 0: return True
+        except Exception: pass
+        return False
+
+    def listen(self, audio_path=None, duration=5):
+        """Record audio and transcribe. Returns (text, language_code)."""
+        if not self.has_stt:
+            return None, None
+        self._load_whisper()
+        if not self.whisper_model:
+            return None, None
+
+        if not audio_path:
+            audio_path = self._record(duration)
+            if not audio_path:
+                return None, None
+
+        try:
+            segments, info = self.whisper_model.transcribe(
+                audio_path,
+                language=VOICE_LANG if VOICE_LANG not in ("auto", "") else None,
+                beam_size=5,
+            )
+            text = " ".join(seg.text.strip() for seg in segments)
+            lang = info.language
+            self.detected_lang = lang
+            return text, lang
+        except Exception as e:
+            print(f"[Voice] STT error: {e}", flush=True)
+            return None, None
+
+    def speak(self, text, lang=None):
+        """Speak text in the given language using edge-tts or OS-native."""
+        if not self.has_tts or not text:
+            return
+
+        lang = lang or self.detected_lang or "en"
+        voice = VOICE_MAP.get(lang, VOICE_MAP.get("en"))
+
+        if self._edge_tts:
+            self._speak_edge(text, voice)
+        else:
+            self._speak_native(text, lang)
+
+    def _speak_edge(self, text, voice):
+        """Use edge-tts (async, but we run sync via subprocess for simplicity)."""
+        import tempfile
+        tmp = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False)
+        tmp_path = tmp.name
+        tmp.close()
+        try:
+            subprocess.run(
+                ["python", "-m", "edge_tts", "--voice", voice, "--text", text,
+                 "--write-media", tmp_path],
+                capture_output=True, timeout=30,
+            )
+            self._play_audio(tmp_path)
+        except Exception as e:
+            print(f"[Voice] TTS error: {e}", flush=True)
+        finally:
+            try: os.unlink(tmp_path)
+            except Exception: pass
+
+    def _speak_native(self, text, lang):
+        """Fallback to OS-native TTS."""
+        safe_text = text[:500]
+        try:
+            if platform.system() == "Darwin":
+                subprocess.run(["say", safe_text], timeout=30)
+            elif platform.system() == "Windows":
+                ps_cmd = f'Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak("{safe_text.replace(chr(34), chr(39))}")'
+                subprocess.run(["powershell", "-Command", ps_cmd], timeout=30)
+            else:
+                lang_flag = f"-v{lang}" if lang != "en" else ""
+                subprocess.run(["espeak", lang_flag, safe_text], timeout=30)
+        except Exception as e:
+            print(f"[Voice] Native TTS error: {e}", flush=True)
+
+    def _record(self, duration):
+        """Record from microphone. Returns temp file path."""
+        import tempfile
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp_path = tmp.name
+        tmp.close()
+
+        try:
+            system = platform.system()
+            if system == "Linux":
+                subprocess.run(
+                    ["arecord", "-f", "S16_LE", "-r", "16000", "-c", "1",
+                     "-d", str(duration), tmp_path],
+                    timeout=duration + 5)
+            elif system == "Darwin":
+                subprocess.run(
+                    ["sox", "-d", "-r", "16000", "-c", "1", tmp_path,
+                     "trim", "0", str(duration)],
+                    timeout=duration + 5)
+            elif system == "Windows":
+                ps_script = f"""
+Add-Type -AssemblyName System.Speech
+$r = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+$r.SetInputToDefaultAudioDevice()
+$r.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+$r.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Single)
+Start-Sleep -Seconds {duration}
+$r.RecognizeAsyncStop()
+"""
+                # Windows recording via PowerShell + ffmpeg if available
+                try:
+                    subprocess.run(
+                        ["ffmpeg", "-f", "dshow", "-i", "audio=Microphone",
+                         "-t", str(duration), "-ar", "16000", "-ac", "1", "-y", tmp_path],
+                        capture_output=True, timeout=duration + 5)
+                except FileNotFoundError:
+                    print("[Voice] Install ffmpeg for microphone recording on Windows", flush=True)
+                    return None
+            else:
+                return None
+
+            if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 1000:
+                return tmp_path
+        except Exception as e:
+            print(f"[Voice] Record error: {e}", flush=True)
+
+        try: os.unlink(tmp_path)
+        except Exception: pass
+        return None
+
+    def _play_audio(self, path):
+        """Play an audio file cross-platform."""
+        try:
+            system = platform.system()
+            if system == "Darwin":
+                subprocess.run(["afplay", path], timeout=60)
+            elif system == "Windows":
+                subprocess.run(
+                    ["powershell", "-Command",
+                     f'(New-Object Media.SoundPlayer "{path}").PlaySync()'],
+                    timeout=60)
+            elif system == "Linux":
+                for player in ["aplay", "mpv", "ffplay -nodisp -autoexit"]:
+                    try:
+                        cmd = player.split() + [path]
+                        subprocess.run(cmd, capture_output=True, timeout=60)
+                        return
+                    except FileNotFoundError: continue
+        except Exception as e:
+            print(f"[Voice] Play error: {e}", flush=True)
+
+    @property
+    def available(self):
+        return self.has_stt or self.has_tts
+
+    def status(self):
+        stt = f"Whisper ({VOICE_MODEL})" if self.has_stt else "off"
+        tts = "edge-tts" if self._edge_tts else ("native" if self.has_tts else "off")
+        return f"STT: {stt} | TTS: {tts}"
 
 
 # ═══ SYSTEM DETECTION ════════════════════════════════════════════════════════
@@ -839,6 +1087,30 @@ def build_tools(conn, memory, skills, scheduler):
     tools.register("list_agents",     "Show all agents", tool_agents)
     tools.register("list_queue",      "Show recent queue", tool_queue)
     tools.register("finish",          "Return final answer. Input: the answer", lambda x: x)
+
+    # ── Voice tools (registered but no-op if voice unavailable) ──
+
+    def tool_voice_respond(text):
+        """Speak a response out loud. Input: text to speak"""
+        v = globals().get("_active_voice")
+        if v and v.has_tts:
+            v.speak(text)
+            return f"Spoke: {text[:100]}..."
+        return "Voice TTS not available"
+
+    def tool_set_voice_lang(lang):
+        """Set TTS language. Input: language code (en, ta, ml, te, kn, hi, mr, bn, gu, pa, ur)"""
+        global VOICE_LANG
+        lang = lang.strip().lower()
+        if lang in VOICE_MAP:
+            VOICE_LANG = lang
+            v = globals().get("_active_voice")
+            if v: v.detected_lang = lang
+            return f"Voice language set to: {lang}"
+        return f"Unknown language: {lang}. Supported: {', '.join(sorted(set(k for k in VOICE_MAP if len(k)==2)))}"
+
+    tools.register("voice_respond",   "Speak text aloud via TTS. Input: text to speak", tool_voice_respond)
+    tools.register("set_voice_lang",  "Set TTS language. Input: language code (en/ta/ml/te/kn/hi)", tool_set_voice_lang)
     return tools
 
 
@@ -886,6 +1158,7 @@ class AutonomousAgent:
         self.rules = RuleEngine()
         self.chain = None
         self.role = config.get("role", "general")
+        self.voice = VoiceEngine() if VOICE_ENABLED != "off" else None
 
     def boot(self, sys_info):
         print(f"[{self.agent_id}] System: {sys_info['os']} {sys_info['arch']} | "
@@ -900,9 +1173,11 @@ class AutonomousAgent:
         print(f"[{self.agent_id}] Role: {self.role} | Mode: {mode}", flush=True)
         print(f"[{self.agent_id}] Provider: {self.chain.active_name()}", flush=True)
         print(f"[{self.agent_id}] Chain: {' → '.join(self.chain.provider_names())}", flush=True)
+        voice_status = self.voice.status() if self.voice and self.voice.available else "off"
         print(f"[{self.agent_id}] Tools: {len(self.tools.names())} | "
               f"Skills: {len(self.skills.list_all())} | "
-              f"FTS: {'yes' if self.memory.has_fts else 'no'}", flush=True)
+              f"FTS: {'yes' if self.memory.has_fts else 'no'} | "
+              f"Voice: {voice_status}", flush=True)
 
         self.memory.remember("_boot", datetime.now().isoformat())
         self.memory.remember("_mode", mode)
@@ -946,6 +1221,10 @@ class AutonomousAgent:
         mem_lines = "\n".join(f"  {k}: {v}" for k, v in mems.items() if not k.startswith("_"))
         skill_lines = "\n".join(f"  {s['name']}: {s['desc']}" for s in self.skills.list_all()[:5])
 
+        voice_hint = ""
+        if self.voice and self.voice.available:
+            voice_hint = f"\nVOICE: {self.voice.status()}. Use voice_respond to speak answers aloud. Use set_voice_lang to switch language.\n"
+
         system = f"""You are {self.agent_id}, an autonomous AI agent in the HyperClaw system.
 Role: {self.role}
 
@@ -957,7 +1236,7 @@ MEMORIES:
 
 LEARNED SKILLS:
 {skill_lines or '  (none yet)'}
-
+{voice_hint}
 Reply with one JSON object per step:
 {{"thought":"reasoning","action":"tool_name","action_input":"input"}}
 Use "finish" action when done. After complex multi-step tasks, consider using create_skill to save reusable skills."""
@@ -1067,9 +1346,13 @@ Use "finish" action when done. After complex multi-step tasks, consider using cr
 
 # ═══ MAIN LOOP ═══════════════════════════════════════════════════════════════
 
+_active_voice = None
+
 def main():
+    global _active_voice
+
     print(f"[{AGENT_ID}] ════════════════════════════════════════", flush=True)
-    print(f"[{AGENT_ID}] HyperClaw Autonomous Agent — JARVIS v3", flush=True)
+    print(f"[{AGENT_ID}] HyperClaw Autonomous Agent — JARVIS v4", flush=True)
     print(f"[{AGENT_ID}] ════════════════════════════════════════", flush=True)
 
     sys_info = detect_system()
@@ -1082,11 +1365,22 @@ def main():
     agent = AutonomousAgent(AGENT_ID, conn, config)
     agent.boot(sys_info)
 
+    # Expose voice engine globally so voice tools can use it
+    if agent.voice and agent.voice.available:
+        _active_voice = agent.voice
+        print(f"[{AGENT_ID}] Voice: {agent.voice.status()}", flush=True)
+
     conn.execute("UPDATE agents SET status='running',last_seen=datetime('now') WHERE id=?", (AGENT_ID,))
     conn.commit()
 
+    # Interactive voice mode (stdin is a terminal and voice STT is available)
+    voice_interactive = (agent.voice and agent.voice.has_stt
+                         and VOICE_ENABLED in ("on", "auto")
+                         and os.isatty(0))
+
     tick = 0
     while running:
+        # ── Process queued tasks ──
         for task in conn.execute(
             "SELECT id,from_agent,task_type,payload,priority FROM message_queue WHERE to_agent=? AND status='pending' ORDER BY priority DESC,id ASC LIMIT 5",
             (AGENT_ID,)).fetchall():
@@ -1096,12 +1390,25 @@ def main():
                 conn.execute("UPDATE message_queue SET status='processing',updated_at=datetime('now') WHERE id=?", (task_id,))
                 conn.commit()
                 result = agent.process(task["task_type"], task["payload"])
+                # Speak the result if voice is active
+                if _active_voice and _active_voice.has_tts:
+                    _active_voice.speak(result[:300])
                 conn.execute("UPDATE message_queue SET status='done',payload=?,updated_at=datetime('now') WHERE id=?", (result[:4000], task_id))
                 conn.commit()
             except Exception as e:
                 conn.execute("UPDATE message_queue SET status='failed',error_msg=?,retries=retries+1,updated_at=datetime('now') WHERE id=?",
                              (traceback.format_exc()[:500], task_id))
                 conn.commit()
+
+        # ── Voice input (interactive mode — listen when idle) ──
+        if voice_interactive and tick % 3 == 0:
+            text, lang = agent.voice.listen(duration=3)
+            if text and text.strip():
+                print(f"[{AGENT_ID}] Voice ({lang}): {text}", flush=True)
+                result = agent.process("voice", text)
+                print(f"[{AGENT_ID}] → {result[:200]}", flush=True)
+                if _active_voice and _active_voice.has_tts:
+                    _active_voice.speak(result[:300], lang=lang)
 
         tick += 1
         if tick % 10 == 0: agent.run_scheduled()
