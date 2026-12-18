@@ -754,24 +754,15 @@ build_agent_docker_image() {
 FROM python:3.12-slim
 
 LABEL maintainer="HyperClaw" \
-      description="NanoClaw isolated agent container" \
-      version="1.0"
+      description="NanoClaw isolated agent container — JARVIS Mode" \
+      version="2.0"
 
-# Minimal runtime deps
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
       sqlite3 curl ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-# Create unprivileged agent user
 RUN useradd -m -u 1001 -s /bin/bash agent
-
-# Install Python AI SDKs (lightweight versions)
-RUN pip install --no-cache-dir \
-    anthropic==0.34.0 \
-    openai==1.47.0 \
-    requests==2.32.3 \
-    httpx==0.27.2
 
 WORKDIR /workspace
 USER agent
@@ -781,7 +772,11 @@ COPY --chown=agent:agent agent_runner.py /workspace/agent_runner.py
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     AGENT_ID="unknown" \
-    HC_DB_PATH="/data/queue.db"
+    HC_DB_PATH="/data/queue.db" \
+    OLLAMA_BASE_URL="http://172.17.0.1:11434" \
+    OLLAMA_MODEL="qwen3:8b" \
+    MAX_REACT_STEPS="10" \
+    WORKSPACE="/workspace/agent"
 
 ENTRYPOINT ["python", "-u", "/workspace/agent_runner.py"]
 DOCKERFILE
@@ -789,27 +784,40 @@ DOCKERFILE
   cat > "${IMG_DIR}/agent_runner.py" <<'PYTHON'
 #!/usr/bin/env python3
 """
-HyperClaw Agent Runner — NanoClaw isolated agent
-Each agent runs in its own Docker container with scoped filesystem access.
+HyperClaw Autonomous Agent — JARVIS Mode
+Self-thinking agent with ReAct reasoning loop, built-in tools,
+persistent memory, and rule-based fallback for offline operation.
+
+Runs fully local via Ollama. Zero cloud dependency.
+Falls back to rule engine when no LLM is available.
 """
 import os
 import sys
+import io
+import re
 import json
 import time
 import sqlite3
 import signal
+import subprocess
 import traceback
+import contextlib
+import urllib.request
 from datetime import datetime
 
-AGENT_ID  = os.environ.get("AGENT_ID",   "agent-unknown")
-DB_PATH   = os.environ.get("HC_DB_PATH", "/data/queue.db")
-TEAM_FILE = os.environ.get("TEAMS_JSON", "/config/teams.json")
+AGENT_ID   = os.environ.get("AGENT_ID",       "agent-unknown")
+DB_PATH    = os.environ.get("HC_DB_PATH",      "/data/queue.db")
+TEAM_FILE  = os.environ.get("TEAMS_JSON",      "/config/teams.json")
+OLLAMA_URL = os.environ.get("OLLAMA_BASE_URL", "http://172.17.0.1:11434")
+OLLAMA_MDL = os.environ.get("OLLAMA_MODEL",    "qwen3:8b")
+MAX_STEPS  = int(os.environ.get("MAX_REACT_STEPS", "10"))
+WORKSPACE  = os.environ.get("WORKSPACE",       "/workspace/agent")
 
 running = True
 
 def signal_handler(sig, frame):
     global running
-    print(f"[{AGENT_ID}] Signal {sig} received, shutting down...", flush=True)
+    print(f"[{AGENT_ID}] Signal {sig} — shutting down...", flush=True)
     running = False
 
 signal.signal(signal.SIGTERM, signal_handler)
@@ -832,139 +840,314 @@ def load_agent_config():
                 return agent
     return {}
 
+def call_ollama(prompt, model=None, system=None):
+    mdl = model or OLLAMA_MDL
+    body = {
+        "model": mdl, "prompt": prompt, "stream": False,
+        "options": {"temperature": 0.4, "num_predict": 1024},
+    }
+    if system:
+        body["system"] = system
+    req = urllib.request.Request(
+        f"{OLLAMA_URL}/api/generate",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            data = json.loads(resp.read())
+            return data.get("response", "")
+    except Exception as e:
+        return f"[LLM_ERROR] {e}"
+
+def llm_is_available():
+    try:
+        result = call_ollama("Reply with exactly: OK")
+        return "OK" in result and "LLM_ERROR" not in result
+    except Exception:
+        return False
+
+class Memory:
+    def __init__(self, conn, agent_id):
+        self.conn = conn
+        self.agent_id = agent_id
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS agent_memory (
+                agent_id TEXT NOT NULL, key TEXT NOT NULL,
+                value TEXT NOT NULL, ts TEXT DEFAULT (datetime('now')),
+                PRIMARY KEY (agent_id, key))""")
+        self.conn.commit()
+
+    def remember(self, key, value):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO agent_memory(agent_id,key,value) VALUES(?,?,?)",
+            (self.agent_id, key, value))
+        self.conn.commit()
+        return f"Stored: {key}"
+
+    def recall(self, key):
+        row = self.conn.execute(
+            "SELECT value FROM agent_memory WHERE agent_id=? AND key=?",
+            (self.agent_id, key)).fetchone()
+        return row["value"] if row else None
+
+    def recall_all(self):
+        rows = self.conn.execute(
+            "SELECT key,value FROM agent_memory WHERE agent_id=? ORDER BY ts DESC LIMIT 20",
+            (self.agent_id,)).fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
+    def forget(self, key):
+        self.conn.execute(
+            "DELETE FROM agent_memory WHERE agent_id=? AND key=?",
+            (self.agent_id, key))
+        self.conn.commit()
+        return f"Forgot: {key}"
+
+class ToolRegistry:
+    def __init__(self):
+        self._tools = {}
+    def register(self, name, description, fn):
+        self._tools[name] = {"desc": description, "fn": fn}
+    def execute(self, name, input_str):
+        tool = self._tools.get(name)
+        if not tool:
+            return f"Unknown tool: {name}. Available: {', '.join(self._tools)}"
+        try:
+            return str(tool["fn"](input_str))[:4000]
+        except Exception as e:
+            return f"Tool error ({name}): {e}"
+    def describe(self):
+        return "\n".join(f"  {n}: {t['desc']}" for n, t in self._tools.items())
+    def names(self):
+        return list(self._tools.keys())
+
+def build_tools(conn, memory):
+    tools = ToolRegistry()
+    def tool_shell(cmd):
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30, cwd=WORKSPACE)
+        out = (r.stdout + r.stderr).strip()
+        return f"[exit {r.returncode}]\n{out}" if out else f"[exit {r.returncode}] (no output)"
+    def tool_read(path):
+        with open(path.strip()) as f: return f.read()[:5000]
+    def tool_write(s):
+        path, _, content = s.partition("|")
+        if not content: return "Format: filepath|content"
+        os.makedirs(os.path.dirname(path.strip()) or ".", exist_ok=True)
+        with open(path.strip(), "w") as f: f.write(content)
+        return f"Wrote {len(content)} bytes to {path.strip()}"
+    def tool_python(code):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): exec(code, {"__builtins__": __builtins__}, {})
+        out = buf.getvalue()
+        return out[:3000] if out else "(executed, no output)"
+    def tool_http(url):
+        req = urllib.request.Request(url.strip(), headers={"User-Agent": "HyperClaw/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read().decode("utf-8", errors="replace")[:5000]
+    def tool_remember(s):
+        k, _, v = s.partition("|")
+        return "Format: key|value" if not v else memory.remember(k.strip(), v.strip())
+    def tool_recall(key):
+        val = memory.recall(key.strip())
+        return val if val else f"No memory for '{key.strip()}'"
+    def tool_recall_all(_):
+        m = memory.recall_all()
+        return "\n".join(f"  {k}: {v}" for k, v in m.items()) if m else "(empty memory)"
+    def tool_delegate(s):
+        parts = s.split("|", 2)
+        if len(parts) < 3: return "Format: agent_id|task_type|payload"
+        to_a, tt, pl = (p.strip() for p in parts)
+        conn.execute("INSERT INTO message_queue(from_agent,to_agent,task_type,payload) VALUES(?,?,?,?)",
+                      (AGENT_ID, to_a, tt, pl))
+        conn.commit()
+        return f"Delegated {tt} to {to_a}"
+    def tool_agents(_):
+        rows = conn.execute("SELECT id,name,status,last_seen FROM agents ORDER BY id").fetchall()
+        return "\n".join(f"  {r['id']}: {r['name']} [{r['status']}] (seen: {r['last_seen'] or 'never'})" for r in rows)
+    def tool_queue(_):
+        rows = conn.execute("SELECT id,from_agent,to_agent,task_type,status FROM message_queue ORDER BY id DESC LIMIT 10").fetchall()
+        return "\n".join(f"  #{r['id']} {r['from_agent']}>{r['to_agent']} [{r['task_type']}] {r['status']}" for r in rows) if rows else "(queue empty)"
+
+    tools.register("shell",       "Run a shell command", tool_shell)
+    tools.register("read_file",   "Read a file", tool_read)
+    tools.register("write_file",  "Write a file (filepath|content)", tool_write)
+    tools.register("python",      "Execute Python code", tool_python)
+    tools.register("http_get",    "HTTP GET a URL", tool_http)
+    tools.register("remember",    "Save to memory (key|value)", tool_remember)
+    tools.register("recall",      "Recall memory by key", tool_recall)
+    tools.register("recall_all",  "List all memories", tool_recall_all)
+    tools.register("delegate",    "Send task to agent (agent_id|task_type|payload)", tool_delegate)
+    tools.register("list_agents", "Show all agents", tool_agents)
+    tools.register("list_queue",  "Show recent queue", tool_queue)
+    tools.register("finish",      "Return final answer", lambda x: x)
+    return tools
+
+CODE_TEMPLATES = {
+    "hello world": 'print("Hello, World!")',
+    "fibonacci": "def fib(n):\n    a,b=0,1\n    for _ in range(n): yield a; a,b=b,a+b\nfor x in fib(10): print(x)",
+    "factorial": "def fact(n): return 1 if n<=1 else n*fact(n-1)\nfor i in range(10): print(f'{i}!={fact(i)}')",
+    "sort": "d=[38,27,43,3,9,82,10]\nprint('Before:',d)\nd.sort()\nprint('After:',d)",
+    "reverse": 'print("HyperClaw"[::-1])',
+    "prime": "def ip(n):\n  if n<2: return False\n  for i in range(2,int(n**.5)+1):\n    if n%i==0: return False\n  return True\nprint([n for n in range(100) if ip(n)])",
+}
+
+class RuleEngine:
+    def can_handle(self, tt, payload):
+        if tt in ("echo","shell","read_file","write_file","http","delegate"): return True
+        if tt == "code": return any(k in payload.lower() for k in CODE_TEMPLATES)
+        return False
+    def handle(self, tt, payload, tools):
+        if tt == "echo": return f"ECHO: {payload}"
+        if tt in ("shell","read_file","write_file","http_get"):
+            tname = "http_get" if tt == "http" else tt
+            return tools.execute(tname, payload)
+        if tt == "delegate": return tools.execute("delegate", payload)
+        if tt == "code":
+            for p, t in CODE_TEMPLATES.items():
+                if p in payload.lower():
+                    return f"# Rule engine (no LLM)\n# Task: {payload}\n\n{t}"
+        return None
+
+class AutonomousAgent:
+    def __init__(self, agent_id, conn, config):
+        self.agent_id = agent_id
+        self.conn = conn
+        self.config = config
+        self.memory = Memory(conn, agent_id)
+        self.tools = build_tools(conn, self.memory)
+        self.rules = RuleEngine()
+        self.has_llm = False
+        self.role = config.get("role", "general")
+        self.model = config.get("model", OLLAMA_MDL)
+
+    def boot(self):
+        print(f"[{self.agent_id}] Booting autonomous agent...", flush=True)
+        print(f"[{self.agent_id}] Role: {self.role} | Model: {self.model}", flush=True)
+        self.has_llm = llm_is_available()
+        mode = "AUTONOMOUS (LLM + tools)" if self.has_llm else "OFFLINE (rule engine + tools)"
+        print(f"[{self.agent_id}] Mode: {mode}", flush=True)
+        self.memory.remember("_boot_time", datetime.now().isoformat())
+        self.memory.remember("_mode", mode)
+
+    def process(self, task_type, payload):
+        if self.rules.can_handle(task_type, payload):
+            result = self.rules.handle(task_type, payload, self.tools)
+            if result is not None: return result
+        if self.has_llm: return self._react(task_type, payload)
+        return self._offline_fallback(task_type, payload)
+
+    def _react(self, task_type, payload):
+        tools_desc = self.tools.describe()
+        memories = self.memory.recall_all()
+        mem_lines = "\n".join(f"  {k}: {v}" for k, v in memories.items() if not k.startswith("_"))
+        system = f"""You are {self.agent_id}, an autonomous AI agent in the HyperClaw system.
+Role: {self.role}
+You think step-by-step and use tools to solve tasks.
+AVAILABLE TOOLS:
+{tools_desc}
+YOUR MEMORIES:
+{mem_lines or '  (none)'}
+Respond with exactly one JSON object per step:
+{{"thought":"your reasoning","action":"tool_name","action_input":"input for the tool"}}
+When done, use action "finish" with your final answer as action_input."""
+
+        history = f"Task [{task_type}]: {payload}"
+        for step in range(1, MAX_STEPS + 1):
+            prompt = f"{history}\n\nStep {step} — respond with JSON:"
+            raw = call_ollama(prompt, self.model, system=system)
+            if "LLM_ERROR" in raw:
+                self.has_llm = False
+                return self._offline_fallback(task_type, payload)
+            parsed = self._parse(raw)
+            if not parsed:
+                history += f"\nStep {step}: {raw[:200]}"
+                continue
+            thought, action, action_input = parsed
+            print(f"[{self.agent_id}] Step {step}: think='{thought[:60]}' act={action}", flush=True)
+            if action == "finish": return action_input
+            observation = self.tools.execute(action, action_input)
+            history += f"\nStep {step}: Thought: {thought}\nAction: {action}({action_input})\nObservation: {observation[:800]}"
+        return f"Reached {MAX_STEPS} steps without finishing."
+
+    def _parse(self, raw):
+        try:
+            s, e = raw.find("{"), raw.rfind("}") + 1
+            if s >= 0 and e > s:
+                o = json.loads(raw[s:e])
+                return o.get("thought",""), o.get("action","finish"), o.get("action_input","")
+        except (json.JSONDecodeError, ValueError): pass
+        a = re.search(r'"action"\s*:\s*"((?:[^"\\]|\\.)*)"', raw)
+        if a:
+            t = re.search(r'"thought"\s*:\s*"((?:[^"\\]|\\.)*)"', raw)
+            i = re.search(r'"action_input"\s*:\s*"((?:[^"\\]|\\.)*)"', raw)
+            return (t.group(1) if t else "", a.group(1), i.group(1) if i else "")
+        return None
+
+    def _offline_fallback(self, tt, payload):
+        return f"[OFFLINE] Task: {tt}. No LLM available. Payload: {payload[:300]}"
+
+    def proactive_check(self):
+        if not self.has_llm:
+            self.has_llm = llm_is_available()
+            if self.has_llm:
+                print(f"[{self.agent_id}] LLM online — switching to autonomous mode", flush=True)
+        stale = self.conn.execute(
+            "SELECT id FROM message_queue WHERE to_agent=? AND status='processing' AND updated_at < datetime('now','-5 minutes')",
+            (self.agent_id,)).fetchall()
+        for t in stale:
+            self.conn.execute("UPDATE message_queue SET status='pending',updated_at=datetime('now') WHERE id=?", (t["id"],))
+        retryable = self.conn.execute(
+            "SELECT id FROM message_queue WHERE to_agent=? AND status='failed' AND retries<3",
+            (self.agent_id,)).fetchall()
+        for t in retryable:
+            self.conn.execute("UPDATE message_queue SET status='pending',updated_at=datetime('now') WHERE id=?", (t["id"],))
+        if stale or retryable: self.conn.commit()
+
 def heartbeat(conn):
     try:
-        conn.execute(
-            "UPDATE agents SET status='running', last_seen=datetime('now') WHERE id=?",
-            (AGENT_ID,)
-        )
+        conn.execute("UPDATE agents SET status='running',last_seen=datetime('now') WHERE id=?",(AGENT_ID,))
         conn.commit()
     except Exception as e:
         print(f"[{AGENT_ID}] Heartbeat error: {e}", flush=True)
 
 def fetch_pending(conn):
-    rows = conn.execute(
-        """SELECT id, from_agent, task_type, payload, priority
-           FROM message_queue
-           WHERE to_agent=? AND status='pending'
-           ORDER BY priority DESC, id ASC
-           LIMIT 5""",
-        (AGENT_ID,)
-    ).fetchall()
-    return rows
+    return conn.execute(
+        "SELECT id,from_agent,task_type,payload,priority FROM message_queue WHERE to_agent=? AND status='pending' ORDER BY priority DESC,id ASC LIMIT 5",
+        (AGENT_ID,)).fetchall()
 
-def process_task(conn, task, config):
-    task_id   = task["id"]
-    task_type = task["task_type"]
-    payload   = task["payload"]
-
-    print(f"[{AGENT_ID}] Processing task_id={task_id} type={task_type}", flush=True)
-
+def process_task(conn, agent, task):
+    task_id = task["id"]
     try:
-        conn.execute(
-            "UPDATE message_queue SET status='processing', updated_at=datetime('now') WHERE id=?",
-            (task_id,)
-        )
+        conn.execute("UPDATE message_queue SET status='processing',updated_at=datetime('now') WHERE id=?",(task_id,))
         conn.commit()
-
-        result = dispatch_task(task_type, payload, config)
-        print(f"[{AGENT_ID}] Task {task_id} completed: {result[:80]}...", flush=True)
-
-        conn.execute(
-            "UPDATE message_queue SET status='done', updated_at=datetime('now') WHERE id=?",
-            (task_id,)
-        )
+        result = agent.process(task["task_type"], task["payload"])
+        conn.execute("UPDATE message_queue SET status='done',payload=?,updated_at=datetime('now') WHERE id=?",(result[:4000],task_id))
         conn.commit()
-        return True
-
     except Exception as e:
-        err = traceback.format_exc()
-        print(f"[{AGENT_ID}] Task {task_id} FAILED: {e}", flush=True)
-        conn.execute(
-            """UPDATE message_queue
-               SET status='failed', error_msg=?, retries=retries+1, updated_at=datetime('now')
-               WHERE id=?""",
-            (err[:500], task_id)
-        )
+        conn.execute("UPDATE message_queue SET status='failed',error_msg=?,retries=retries+1,updated_at=datetime('now') WHERE id=?",(traceback.format_exc()[:500],task_id))
         conn.commit()
-        return False
-
-def dispatch_task(task_type, payload, config):
-    """Route task to appropriate handler based on type."""
-    handlers = {
-        "echo":       lambda p: f"ECHO: {p}",
-        "summarize":  lambda p: call_ai("Summarize this concisely: " + p, config),
-        "analyze":    lambda p: call_ai("Analyze and report on: " + p, config),
-        "code":       lambda p: call_ai("Write clean Python code for: " + p, config),
-        "generic":    lambda p: call_ai(p, config),
-    }
-    handler = handlers.get(task_type, handlers["generic"])
-    return handler(payload)
-
-def call_ai(prompt, config):
-    """Call AI provider based on available API keys."""
-    model = config.get("model", "claude-haiku-4-5-20251001")
-
-    # Try Anthropic first
-    anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if anthropic_key and anthropic_key != "YOUR_ANTHROPIC_KEY":
-        try:
-            import anthropic
-            client = anthropic.Anthropic(api_key=anthropic_key)
-            msg = client.messages.create(
-                model=model,
-                max_tokens=512,
-                messages=[{"role": "user", "content": prompt}]
-            )
-            return msg.content[0].text
-        except Exception as e:
-            print(f"[{AGENT_ID}] Anthropic call failed: {e}", flush=True)
-
-    # Fallback to OpenAI
-    openai_key = os.environ.get("OPENAI_API_KEY", "")
-    if openai_key and openai_key != "YOUR_OPENAI_KEY":
-        try:
-            import openai
-            client = openai.OpenAI(api_key=openai_key)
-            resp = client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=512
-            )
-            return resp.choices[0].message.content
-        except Exception as e:
-            print(f"[{AGENT_ID}] OpenAI call failed: {e}", flush=True)
-
-    # No-key simulation mode
-    return f"[SIM] Agent {AGENT_ID} processed: {prompt[:100]}"
 
 def main():
-    print(f"[{AGENT_ID}] NanoClaw agent starting | db={DB_PATH}", flush=True)
+    print(f"[{AGENT_ID}] HyperClaw Autonomous Agent — JARVIS Mode", flush=True)
     config = load_agent_config()
-    print(f"[{AGENT_ID}] Config loaded: role={config.get('role','unknown')}", flush=True)
-
     conn = get_db()
-    conn.execute(
-        "UPDATE agents SET status='running', last_seen=datetime('now') WHERE id=?",
-        (AGENT_ID,)
-    )
+    conn.execute("UPDATE agents SET status='booting',last_seen=datetime('now') WHERE id=?",(AGENT_ID,))
     conn.commit()
-
+    agent = AutonomousAgent(AGENT_ID, conn, config)
+    agent.boot()
+    conn.execute("UPDATE agents SET status='running',last_seen=datetime('now') WHERE id=?",(AGENT_ID,))
+    conn.commit()
     tick = 0
     while running:
-        tasks = fetch_pending(conn)
-        for task in tasks:
-            if not running:
-                break
-            process_task(conn, task, config)
-
+        for task in fetch_pending(conn):
+            if not running: break
+            process_task(conn, agent, task)
         tick += 1
-        if tick % 30 == 0:
-            heartbeat(conn)
-
+        if tick % 30 == 0: heartbeat(conn)
+        if tick % 60 == 0: agent.proactive_check()
         time.sleep(1)
-
-    conn.execute("UPDATE agents SET status='stopped' WHERE id=?", (AGENT_ID,))
+    conn.execute("UPDATE agents SET status='stopped' WHERE id=?",(AGENT_ID,))
     conn.commit()
     conn.close()
     print(f"[{AGENT_ID}] Stopped cleanly.", flush=True)

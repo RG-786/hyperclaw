@@ -1,8 +1,8 @@
 # HyperClaw
 
-**Multi-agent AI orchestration for minimal hardware.**
+**Autonomous multi-agent AI orchestration for minimal hardware.**
 
-A deployment system that runs a full multi-agent AI stack on a 1-core, 1GB RAM VPS. Four components, four languages, one install script.
+A self-thinking agent system that runs a full multi-agent AI stack on a 1-core, 1GB RAM VPS. Agents think autonomously using a ReAct reasoning loop, use tools, persist memory, and delegate to each other — all running locally via Ollama with zero cloud dependency.
 
 ```
  ┌──────────────────────────────────────────────────────────────┐
@@ -121,27 +121,72 @@ Agents are defined in `config/teams.json`:
 }
 ```
 
-### Supported AI Backends
+### AI Backend
 
 | Backend | Config | Notes |
 |---------|--------|-------|
 | **Ollama** (local) | `OLLAMA_BASE_URL`, `OLLAMA_MODEL` | Free, runs locally. Default: `qwen3:8b` |
-| **Anthropic** | `ANTHROPIC_API_KEY` | Claude models |
-| **OpenAI** | `OPENAI_API_KEY` | GPT models |
 
-Ollama is the default — runs entirely on your machine with no API costs.
+Runs entirely on your machine via Ollama with no API costs and no cloud dependency. Any Ollama model works — Qwen, Llama, DeepSeek, Phi, Gemma, Mistral, etc.
+
+## Autonomous Agent (JARVIS Mode)
+
+Each agent runs an autonomous **ReAct reasoning loop** — it thinks step-by-step, selects tools, executes them, observes results, and iterates until it has an answer. No hardcoded prompts per task type.
+
+### How It Works
+
+```
+Task arrives → Rule engine check → (fast path: direct tool execution)
+                                  → (thinking path: ReAct loop with LLM)
+                                  → (offline path: fallback response)
+```
+
+1. **Rule engine** handles direct tasks (shell, file I/O, delegation) without LLM overhead
+2. **ReAct loop** thinks autonomously for complex tasks — up to 10 steps of Think → Act → Observe
+3. **Offline fallback** stores tasks when no LLM is available, retries when it comes back
+
+### Built-in Tools (12)
+
+| Tool | Description |
+|------|-------------|
+| `shell` | Execute shell commands |
+| `read_file` | Read file contents |
+| `write_file` | Write to files |
+| `python` | Execute Python code |
+| `http_get` | Make HTTP requests |
+| `remember` | Save to persistent memory |
+| `recall` | Recall a memory by key |
+| `recall_all` | List all memories |
+| `delegate` | Send task to another agent |
+| `list_agents` | Show all agents and status |
+| `list_queue` | Show recent queue messages |
+| `finish` | Return final answer |
+
+### Persistent Memory
+
+Agents remember across tasks and restarts. Memory is SQLite-backed and scoped per agent.
+
+### Proactive Monitoring
+
+Every 60 seconds, agents automatically:
+- Recheck LLM availability (auto-switch from offline to autonomous mode)
+- Reset stale tasks stuck in "processing" for >5 minutes
+- Auto-retry failed tasks (up to 3 retries)
 
 ## Task Types
 
+Any task type works — the agent reasons about what to do. These are common conventions:
+
 | Type | What it does |
 |------|-------------|
-| `code` | Generate clean, working code |
-| `summarize` | Condense text into bullet points |
-| `analyze` | Provide key insights on a topic |
-| `research` | Deep-dive explanation |
-| `echo` | Returns the payload (for testing) |
-| `generic` | Freeform prompt to the AI model |
-| `handoff` | Agent-to-agent task delegation |
+| `code` | Agent reasons about and generates code |
+| `summarize` | Agent analyzes and condenses text |
+| `analyze` | Agent investigates and provides insights |
+| `research` | Agent researches and explains |
+| `echo` | Returns the payload (rule engine, no LLM) |
+| `shell` | Direct shell execution (rule engine, no LLM) |
+| `generic` | Freeform — agent decides approach autonomously |
+| `delegate` | Agent-to-agent task delegation |
 
 ## CLI Reference
 
