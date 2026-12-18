@@ -61,6 +61,30 @@ HC_MAX_POS_PCT   = float(os.environ.get("HC_MAX_POSITION_PCT", "5"))
 HC_DAILY_LOSS    = float(os.environ.get("HC_DAILY_LOSS_CAP", "5000"))
 HC_CONF_MIN      = float(os.environ.get("HC_CONFIDENCE_MIN", "0.7"))
 
+# Technical analysis parameters (all user-configurable)
+TA_RSI_PERIOD     = int(os.environ.get("HC_RSI_PERIOD", "14"))
+TA_RSI_OVERSOLD   = float(os.environ.get("HC_RSI_OVERSOLD", "30"))
+TA_RSI_OVERBOUGHT = float(os.environ.get("HC_RSI_OVERBOUGHT", "70"))
+TA_MACD_FAST      = int(os.environ.get("HC_MACD_FAST", "12"))
+TA_MACD_SLOW      = int(os.environ.get("HC_MACD_SLOW", "26"))
+TA_MACD_SIGNAL    = int(os.environ.get("HC_MACD_SIGNAL", "9"))
+TA_BB_PERIOD      = int(os.environ.get("HC_BB_PERIOD", "20"))
+TA_BB_STDDEV      = float(os.environ.get("HC_BB_STDDEV", "2"))
+TA_ST_PERIOD      = int(os.environ.get("HC_SUPERTREND_PERIOD", "10"))
+TA_ST_MULT        = float(os.environ.get("HC_SUPERTREND_MULT", "3"))
+TA_EMA_SHORT      = int(os.environ.get("HC_EMA_SHORT", "20"))
+TA_EMA_MID        = int(os.environ.get("HC_EMA_MID", "50"))
+TA_EMA_LONG       = int(os.environ.get("HC_EMA_LONG", "200"))
+TA_ATR_PERIOD     = int(os.environ.get("HC_ATR_PERIOD", "14"))
+TA_VWAP_PERIOD    = int(os.environ.get("HC_VWAP_PERIOD", "20"))
+TA_VOL_SPIKE      = float(os.environ.get("HC_VOL_SPIKE_RATIO", "1.5"))
+TA_SL_ATR_MULT    = float(os.environ.get("HC_SL_ATR_MULT", "2"))    # stoploss = entry ± SL_ATR_MULT * ATR
+TA_TP_ATR_MULT    = float(os.environ.get("HC_TP_ATR_MULT", "3"))    # target   = entry ± TP_ATR_MULT * ATR
+TA_SR_WINDOW      = int(os.environ.get("HC_SR_WINDOW", "20"))       # support/resistance lookback
+
+# Custom strategies file (JSON — user-defined rules like Open=Low, Open=High, candle patterns)
+HC_STRATEGIES_FILE = os.environ.get("HC_STRATEGIES_FILE", "")
+
 running = True
 
 def signal_handler(sig, frame):
@@ -574,49 +598,65 @@ class TradingEngine:
         c = self._clean(data["close"])
         h = self._clean(data["high"])
         l = self._clean(data["low"])
+        o = self._clean(data["open"])
         v = self._clean(data["volume"])
         if len(c) < 30: return f"Insufficient data for {symbol} ({len(c)} days)"
         ind = {}
         ind["price"] = c[-1]
-        ind["rsi"] = _ta_rsi(c)
-        ind["macd"], ind["macd_sig"], ind["macd_hist"] = _ta_macd(c)
-        ind["bb_upper"], ind["bb_mid"], ind["bb_lower"] = _ta_bb(c)
-        st_dir, st_lvl = _ta_supertrend(h, l, c) or (None, None)
+        ind["rsi"] = _ta_rsi(c, TA_RSI_PERIOD)
+        ind["macd"], ind["macd_sig"], ind["macd_hist"] = _ta_macd(c, TA_MACD_FAST, TA_MACD_SLOW, TA_MACD_SIGNAL)
+        ind["bb_upper"], ind["bb_mid"], ind["bb_lower"] = _ta_bb(c, TA_BB_PERIOD, TA_BB_STDDEV)
+        st_dir, st_lvl = _ta_supertrend(h, l, c, TA_ST_PERIOD, TA_ST_MULT) or (None, None)
         ind["supertrend"], ind["st_level"] = st_dir, st_lvl
-        ind["vwap"] = _ta_vwap(h[-20:], l[-20:], c[-20:], v[-20:])
-        ind["ema_20"] = _ta_ema(c, 20)[-1] if len(c) >= 20 else None
-        ind["ema_50"] = _ta_ema(c, 50)[-1] if len(c) >= 50 else None
-        ind["ema_200"] = _ta_ema(c, 200)[-1] if len(c) >= 200 else None
-        ind["atr"] = _ta_atr(h, l, c)
+        vp = TA_VWAP_PERIOD
+        ind["vwap"] = _ta_vwap(h[-vp:], l[-vp:], c[-vp:], v[-vp:])
+        ind["ema_short"] = _ta_ema(c, TA_EMA_SHORT)[-1] if len(c) >= TA_EMA_SHORT else None
+        ind["ema_mid"] = _ta_ema(c, TA_EMA_MID)[-1] if len(c) >= TA_EMA_MID else None
+        ind["ema_long"] = _ta_ema(c, TA_EMA_LONG)[-1] if len(c) >= TA_EMA_LONG else None
+        ind["atr"] = _ta_atr(h, l, c, TA_ATR_PERIOD)
         ind["volume"] = v[-1] if v else 0
         ind["avg_volume"] = sum(v[-20:]) / min(len(v), 20) if v else 0
-        ind["support"], ind["resistance"] = _ta_support_resistance(c)
+        ind["support"], ind["resistance"] = _ta_support_resistance(c, TA_SR_WINDOW)
         ind["52w_high"] = max(c) if c else 0
         ind["52w_low"] = min(c) if c else 0
+
+        # Candle pattern detection (uses OHLC)
+        candles = self._detect_candles(o, h, l, c) if len(o) >= 3 else []
+        ind["candle_patterns"] = candles
+
+        # Custom strategy signals
+        strat_signals = self._run_strategies(o, h, l, c, v, ind)
+        ind["strategy_signals"] = strat_signals
 
         lines = [f"═══ Technical Analysis: {symbol.upper()} ═══",
                  f"Price: ₹{ind['price']:.2f}"]
         def fmt(label, val, suffix=""): return f"  {label}: {val:.2f}{suffix}" if val else f"  {label}: N/A"
-        lines.append(fmt("RSI(14)", ind["rsi"]))
+        lines.append(fmt(f"RSI({TA_RSI_PERIOD})", ind["rsi"]))
         if ind["rsi"]:
-            if ind["rsi"] < 30: lines.append("    → OVERSOLD (bullish)")
-            elif ind["rsi"] > 70: lines.append("    → OVERBOUGHT (bearish)")
+            if ind["rsi"] < TA_RSI_OVERSOLD: lines.append(f"    → OVERSOLD (bullish, <{TA_RSI_OVERSOLD})")
+            elif ind["rsi"] > TA_RSI_OVERBOUGHT: lines.append(f"    → OVERBOUGHT (bearish, >{TA_RSI_OVERBOUGHT})")
         lines.append(fmt("MACD", ind["macd"]))
         lines.append(fmt("MACD Signal", ind["macd_sig"]))
         lines.append(fmt("MACD Histogram", ind["macd_hist"]))
         if ind["macd_hist"]:
             lines.append(f"    → {'BULLISH' if ind['macd_hist'] > 0 else 'BEARISH'} momentum")
-        lines.append(f"  Bollinger: Upper ₹{ind['bb_upper']:.2f} | Mid ₹{ind['bb_mid']:.2f} | Lower ₹{ind['bb_lower']:.2f}" if ind["bb_upper"] else "  Bollinger: N/A")
-        lines.append(f"  Supertrend: {ind['supertrend']} (level ₹{ind['st_level']:.2f})" if ind["supertrend"] else "  Supertrend: N/A")
+        lines.append(f"  Bollinger({TA_BB_PERIOD},{TA_BB_STDDEV}σ): Upper ₹{ind['bb_upper']:.2f} | Mid ₹{ind['bb_mid']:.2f} | Lower ₹{ind['bb_lower']:.2f}" if ind["bb_upper"] else "  Bollinger: N/A")
+        lines.append(f"  Supertrend({TA_ST_PERIOD},{TA_ST_MULT}x): {ind['supertrend']} (level ₹{ind['st_level']:.2f})" if ind["supertrend"] else "  Supertrend: N/A")
         lines.append(fmt("VWAP", ind["vwap"]))
-        lines.append(fmt("EMA(20)", ind["ema_20"]))
-        lines.append(fmt("EMA(50)", ind["ema_50"]))
-        lines.append(fmt("EMA(200)", ind["ema_200"]))
-        lines.append(fmt("ATR(14)", ind["atr"]))
+        lines.append(fmt(f"EMA({TA_EMA_SHORT})", ind["ema_short"]))
+        lines.append(fmt(f"EMA({TA_EMA_MID})", ind["ema_mid"]))
+        lines.append(fmt(f"EMA({TA_EMA_LONG})", ind["ema_long"]))
+        lines.append(fmt(f"ATR({TA_ATR_PERIOD})", ind["atr"]))
         lines.append(f"  Volume: {ind['volume']:,.0f} (avg: {ind['avg_volume']:,.0f})")
-        if ind["volume"] > ind["avg_volume"] * 1.5: lines.append("    → VOLUME SPIKE")
+        if ind["volume"] > ind["avg_volume"] * TA_VOL_SPIKE: lines.append(f"    → VOLUME SPIKE (>{TA_VOL_SPIKE}x avg)")
         lines.append(f"  Support: ₹{ind['support']:.2f} | Resistance: ₹{ind['resistance']:.2f}" if ind["support"] else "")
         lines.append(f"  52W Range: ₹{ind['52w_low']:.2f} — ₹{ind['52w_high']:.2f}")
+        if candles:
+            lines.append(f"  Candle Patterns: {', '.join(candles)}")
+        if strat_signals:
+            lines.append(f"  Strategy Signals:")
+            for s in strat_signals: lines.append(f"    → {s}")
+        lines.append(f"\n  Config: RSI({TA_RSI_PERIOD}) MACD({TA_MACD_FAST}/{TA_MACD_SLOW}/{TA_MACD_SIGNAL}) BB({TA_BB_PERIOD},{TA_BB_STDDEV}σ) ST({TA_ST_PERIOD},{TA_ST_MULT}x) EMA({TA_EMA_SHORT}/{TA_EMA_MID}/{TA_EMA_LONG}) SL({TA_SL_ATR_MULT}xATR) TP({TA_TP_ATR_MULT}xATR)")
         return "\n".join(lines), ind
 
     def signal(self, symbol):
@@ -632,8 +672,8 @@ class TradingEngine:
                  f"Reasoning: {reason}"]
 
         if conf >= HC_CONF_MIN and direction != "HOLD" and atr > 0:
-            sl = round(price - 2 * atr, 2) if direction == "BUY" else round(price + 2 * atr, 2)
-            tgt = round(price + 3 * atr, 2) if direction == "BUY" else round(price - 3 * atr, 2)
+            sl = round(price - TA_SL_ATR_MULT * atr, 2) if direction == "BUY" else round(price + TA_SL_ATR_MULT * atr, 2)
+            tgt = round(price + TA_TP_ATR_MULT * atr, 2) if direction == "BUY" else round(price - TA_TP_ATR_MULT * atr, 2)
             risk = abs(price - sl)
             rr = abs(tgt - price) / risk if risk else 0
             max_qty = int((HC_PAPER_CAPITAL * HC_MAX_POS_PCT / 100) / price) if price else 0
@@ -655,14 +695,13 @@ class TradingEngine:
         buy, sell, total = 0, 0, 0
         rsi = ind.get("rsi")
         if rsi is not None:
-            if rsi < 30: buy += 2
-            elif rsi < 40: buy += 1
-            elif rsi > 70: sell += 2
-            elif rsi > 60: sell += 1
+            if rsi < TA_RSI_OVERSOLD: buy += 2
+            elif rsi < TA_RSI_OVERSOLD + 10: buy += 1
+            elif rsi > TA_RSI_OVERBOUGHT: sell += 2
+            elif rsi > TA_RSI_OVERBOUGHT - 10: sell += 1
             total += 2
         mh = ind.get("macd_hist")
         if mh is not None:
-            (buy if mh > 0 else sell).__class__  # just for clarity
             if mh > 0: buy += 2
             else: sell += 2
             total += 2
@@ -676,9 +715,9 @@ class TradingEngine:
         if st == "BUY": buy += 2
         elif st == "SELL": sell += 2
         if st: total += 2
-        e20, e50 = ind.get("ema_20"), ind.get("ema_50")
-        if e20 and e50:
-            if e20 > e50: buy += 1.5
+        es, em = ind.get("ema_short"), ind.get("ema_mid")
+        if es and em:
+            if es > em: buy += 1.5
             else: sell += 1.5
             total += 1.5
         vw = ind.get("vwap")
@@ -687,10 +726,20 @@ class TradingEngine:
             else: sell += 1
             total += 1
         v, av = ind.get("volume", 0), ind.get("avg_volume", 0)
-        if v and av and v > av * 1.5:
+        if v and av and v > av * TA_VOL_SPIKE:
             total += 0.5
             if buy > sell: buy += 0.5
             else: sell += 0.5
+        # Candle patterns add bonus confidence
+        for cp in ind.get("candle_patterns", []):
+            if "bullish" in cp.lower(): buy += 1
+            elif "bearish" in cp.lower(): sell += 1
+            total += 1
+        # Custom strategy signals
+        for ss in ind.get("strategy_signals", []):
+            if "BUY" in ss.upper(): buy += 1.5
+            elif "SELL" in ss.upper(): sell += 1.5
+            total += 1.5
         if total == 0: return 0, "HOLD", "Insufficient data"
         bp, sp = buy / total, sell / total
         if bp > sp and bp >= 0.4:
@@ -703,19 +752,190 @@ class TradingEngine:
         r = []
         rsi = ind.get("rsi")
         if rsi:
-            if rsi < 30: r.append(f"RSI oversold ({rsi:.0f})")
-            elif rsi > 70: r.append(f"RSI overbought ({rsi:.0f})")
-            elif d == "BUY" and rsi < 45: r.append(f"RSI low ({rsi:.0f})")
-            elif d == "SELL" and rsi > 55: r.append(f"RSI high ({rsi:.0f})")
+            if rsi < TA_RSI_OVERSOLD: r.append(f"RSI oversold ({rsi:.0f}<{TA_RSI_OVERSOLD})")
+            elif rsi > TA_RSI_OVERBOUGHT: r.append(f"RSI overbought ({rsi:.0f}>{TA_RSI_OVERBOUGHT})")
+            elif d == "BUY" and rsi < 50: r.append(f"RSI low ({rsi:.0f})")
+            elif d == "SELL" and rsi > 50: r.append(f"RSI high ({rsi:.0f})")
         st = ind.get("supertrend")
         if st: r.append(f"Supertrend {st}")
         mh = ind.get("macd_hist")
         if mh: r.append(f"MACD {'bullish' if mh > 0 else 'bearish'}")
-        e20, e50 = ind.get("ema_20"), ind.get("ema_50")
-        if e20 and e50: r.append(f"EMA {'golden' if e20 > e50 else 'death'} cross")
+        es, em = ind.get("ema_short"), ind.get("ema_mid")
+        if es and em: r.append(f"EMA {'golden' if es > em else 'death'} cross ({TA_EMA_SHORT}/{TA_EMA_MID})")
         vw, p = ind.get("vwap"), ind.get("price", 0)
         if vw and p: r.append(f"Price {'above' if p > vw else 'below'} VWAP")
+        for cp in ind.get("candle_patterns", []): r.append(cp)
+        for ss in ind.get("strategy_signals", []): r.append(ss)
         return "; ".join(r) or "Multiple confirming signals"
+
+    def _detect_candles(self, opens, highs, lows, closes):
+        """Detect common candlestick patterns from the last few bars."""
+        patterns = []
+        if len(opens) < 3: return patterns
+        o, h, l, c = opens[-1], highs[-1], lows[-1], closes[-1]
+        o1, h1, l1, c1 = opens[-2], highs[-2], lows[-2], closes[-2]
+        o2, h2, l2, c2 = opens[-3], highs[-3], lows[-3], closes[-3]
+        body = abs(c - o)
+        rng = h - l if h > l else 0.01
+
+        # Open = Low (bullish — buyers in control from open)
+        if o and l and abs(o - l) < rng * 0.02:
+            patterns.append("Open=Low (bullish)")
+        # Open = High (bearish — sellers in control from open)
+        if o and h and abs(o - h) < rng * 0.02:
+            patterns.append("Open=High (bearish)")
+
+        # Doji (indecision — body < 10% of range)
+        if body < rng * 0.1:
+            patterns.append("Doji (indecision)")
+        # Hammer / Hanging Man (small body at top, long lower shadow)
+        lower_shadow = min(o, c) - l
+        upper_shadow = h - max(o, c)
+        if lower_shadow > body * 2 and upper_shadow < body * 0.5 and body > 0:
+            if c1 < o1:  # prior downtrend
+                patterns.append("Hammer (bullish reversal)")
+            else:
+                patterns.append("Hanging Man (bearish reversal)")
+        # Inverted Hammer / Shooting Star
+        if upper_shadow > body * 2 and lower_shadow < body * 0.5 and body > 0:
+            if c1 < o1:
+                patterns.append("Inverted Hammer (bullish)")
+            else:
+                patterns.append("Shooting Star (bearish reversal)")
+        # Bullish Engulfing
+        if c1 < o1 and c > o and o <= c1 and c >= o1:
+            patterns.append("Bullish Engulfing")
+        # Bearish Engulfing
+        if c1 > o1 and c < o and o >= c1 and c <= o1:
+            patterns.append("Bearish Engulfing")
+        # Morning Star (3-bar bullish reversal)
+        if c2 < o2 and abs(c1 - o1) < (h1 - l1) * 0.3 and c > o and c > (o2 + c2) / 2:
+            patterns.append("Morning Star (bullish)")
+        # Evening Star (3-bar bearish reversal)
+        if c2 > o2 and abs(c1 - o1) < (h1 - l1) * 0.3 and c < o and c < (o2 + c2) / 2:
+            patterns.append("Evening Star (bearish)")
+        # Three White Soldiers
+        if c > o and c1 > o1 and c2 > o2 and c > c1 > c2:
+            patterns.append("Three White Soldiers (strong bullish)")
+        # Three Black Crows
+        if c < o and c1 < o1 and c2 < o2 and c < c1 < c2:
+            patterns.append("Three Black Crows (strong bearish)")
+        return patterns
+
+    def _run_strategies(self, opens, highs, lows, closes, volumes, ind):
+        """Run user-defined and built-in strategies. Returns list of signal strings."""
+        signals = []
+        if len(opens) < 2: return signals
+        o, h, l, c = opens[-1], highs[-1], lows[-1], closes[-1]
+        rng = h - l if h > l else 0.01
+
+        # ── Built-in strategies ──
+
+        # Open=Low with volume (strong bullish)
+        if abs(o - l) < rng * 0.02 and ind.get("volume", 0) > ind.get("avg_volume", 1) * TA_VOL_SPIKE:
+            signals.append("BUY: Open=Low + Volume Spike")
+        # Open=High with volume (strong bearish)
+        if abs(o - h) < rng * 0.02 and ind.get("volume", 0) > ind.get("avg_volume", 1) * TA_VOL_SPIKE:
+            signals.append("SELL: Open=High + Volume Spike")
+
+        # Price near support with RSI oversold
+        sup = ind.get("support")
+        rsi = ind.get("rsi")
+        if sup and c and rsi and c <= sup * 1.01 and rsi < TA_RSI_OVERSOLD + 5:
+            signals.append(f"BUY: At Support (₹{sup:.2f}) + RSI low ({rsi:.0f})")
+
+        # Price near resistance with RSI overbought
+        res = ind.get("resistance")
+        if res and c and rsi and c >= res * 0.99 and rsi > TA_RSI_OVERBOUGHT - 5:
+            signals.append(f"SELL: At Resistance (₹{res:.2f}) + RSI high ({rsi:.0f})")
+
+        # EMA pullback (price pulls back to EMA and bounces)
+        ema_s = ind.get("ema_short")
+        if ema_s and c and abs(c - ema_s) < rng * 0.5:
+            if ind.get("supertrend") == "BUY":
+                signals.append(f"BUY: EMA({TA_EMA_SHORT}) Pullback in uptrend")
+            elif ind.get("supertrend") == "SELL":
+                signals.append(f"SELL: EMA({TA_EMA_SHORT}) Rejection in downtrend")
+
+        # 52-week breakout
+        h52 = ind.get("52w_high", 0)
+        l52 = ind.get("52w_low", 0)
+        if h52 and c >= h52 * 0.99:
+            signals.append("BUY: Near 52-week High (breakout)")
+        if l52 and c <= l52 * 1.01:
+            signals.append("SELL: Near 52-week Low (breakdown)")
+
+        # ── User-defined strategies from JSON file ──
+        if HC_STRATEGIES_FILE:
+            signals.extend(self._run_custom_strategies(opens, highs, lows, closes, volumes, ind))
+
+        return signals
+
+    def _run_custom_strategies(self, opens, highs, lows, closes, volumes, ind):
+        """Load and execute user-defined strategies from HC_STRATEGIES_FILE.
+
+        JSON format:
+        [
+          {"name": "My Strategy", "conditions": [
+            {"indicator": "rsi", "op": "<", "value": 25},
+            {"indicator": "supertrend", "op": "==", "value": "BUY"},
+            {"indicator": "open_eq_low", "op": "==", "value": true}
+          ], "signal": "BUY", "weight": 2.0}
+        ]
+
+        Available indicators in conditions:
+          rsi, macd_hist, supertrend, ema_short, ema_mid, ema_long, vwap,
+          bb_upper, bb_mid, bb_lower, atr, price, volume, avg_volume,
+          support, resistance, 52w_high, 52w_low,
+          open_eq_low (true/false), open_eq_high (true/false),
+          vol_spike (true/false), candle (pattern name substring)
+        """
+        signals = []
+        try:
+            with open(HC_STRATEGIES_FILE) as f:
+                strategies = json.loads(f.read())
+        except Exception:
+            return signals
+
+        o, h, l, c = opens[-1], highs[-1], lows[-1], closes[-1]
+        rng = h - l if h > l else 0.01
+        # Build evaluation context
+        ctx = dict(ind)
+        ctx["open_eq_low"] = abs(o - l) < rng * 0.02 if o and l else False
+        ctx["open_eq_high"] = abs(o - h) < rng * 0.02 if o and h else False
+        ctx["vol_spike"] = ind.get("volume", 0) > ind.get("avg_volume", 1) * TA_VOL_SPIKE
+
+        ops = {"<": lambda a, b: a < b, ">": lambda a, b: a > b,
+               "<=": lambda a, b: a <= b, ">=": lambda a, b: a >= b,
+               "==": lambda a, b: a == b, "!=": lambda a, b: a != b}
+
+        for strat in strategies:
+            name = strat.get("name", "Custom")
+            conds = strat.get("conditions", [])
+            sig = strat.get("signal", "BUY")
+            if not conds: continue
+
+            all_match = True
+            for cond in conds:
+                indicator = cond.get("indicator", "")
+                op = cond.get("op", "==")
+                val = cond.get("value")
+                if indicator == "candle":
+                    actual = any(val.lower() in cp.lower() for cp in ind.get("candle_patterns", []))
+                else:
+                    actual = ctx.get(indicator)
+                if actual is None:
+                    all_match = False
+                    break
+                fn = ops.get(op)
+                if fn and not fn(actual, val):
+                    all_match = False
+                    break
+
+            if all_match:
+                signals.append(f"{sig}: {name}")
+
+        return signals
 
     def screen(self, criteria=""):
         criteria = criteria.lower().strip()
@@ -771,9 +991,9 @@ class TradingEngine:
 
         # Mandatory stoploss warning
         if not sl:
-            atr = _ta_atr(self._clean(data["high"]), self._clean(data["low"]), self._clean(data["close"]))
+            atr = _ta_atr(self._clean(data["high"]), self._clean(data["low"]), self._clean(data["close"]), TA_ATR_PERIOD)
             if atr:
-                sl = round(price - 2 * atr, 2) if side == "BUY" else round(price + 2 * atr, 2)
+                sl = round(price - TA_SL_ATR_MULT * atr, 2) if side == "BUY" else round(price + TA_SL_ATR_MULT * atr, 2)
 
         if HC_BROKER == "paper" or not HC_BROKER_KEY:
             return self._paper_order(side, symbol, qty, price, sl, tgt)
@@ -1784,6 +2004,61 @@ def build_tools(conn, memory, skills, scheduler, trading=None):
         tools.register("close_position",  "Close an open position. Input: symbol", lambda s: trading.close_position(s.strip()))
         tools.register("trade_history",   "View past trades", lambda _: trading.trade_history())
         tools.register("watchlist",       "Manage watchlist. Input: list | add|SYMBOL|notes | remove|SYMBOL", lambda s: trading.watchlist_manage(s))
+
+        def tool_set_ta_config(cmd):
+            """Change TA parameters at runtime. Input: param=value (e.g. RSI_PERIOD=21, SL_ATR_MULT=1.5)"""
+            global TA_RSI_PERIOD, TA_RSI_OVERSOLD, TA_RSI_OVERBOUGHT, TA_MACD_FAST, TA_MACD_SLOW
+            global TA_MACD_SIGNAL, TA_BB_PERIOD, TA_BB_STDDEV, TA_ST_PERIOD, TA_ST_MULT
+            global TA_EMA_SHORT, TA_EMA_MID, TA_EMA_LONG, TA_ATR_PERIOD, TA_VWAP_PERIOD
+            global TA_VOL_SPIKE, TA_SL_ATR_MULT, TA_TP_ATR_MULT, TA_SR_WINDOW, HC_CONF_MIN
+            param_map = {
+                "RSI_PERIOD": ("TA_RSI_PERIOD", int), "RSI_OVERSOLD": ("TA_RSI_OVERSOLD", float),
+                "RSI_OVERBOUGHT": ("TA_RSI_OVERBOUGHT", float),
+                "MACD_FAST": ("TA_MACD_FAST", int), "MACD_SLOW": ("TA_MACD_SLOW", int),
+                "MACD_SIGNAL": ("TA_MACD_SIGNAL", int),
+                "BB_PERIOD": ("TA_BB_PERIOD", int), "BB_STDDEV": ("TA_BB_STDDEV", float),
+                "SUPERTREND_PERIOD": ("TA_ST_PERIOD", int), "SUPERTREND_MULT": ("TA_ST_MULT", float),
+                "EMA_SHORT": ("TA_EMA_SHORT", int), "EMA_MID": ("TA_EMA_MID", int),
+                "EMA_LONG": ("TA_EMA_LONG", int), "ATR_PERIOD": ("TA_ATR_PERIOD", int),
+                "VWAP_PERIOD": ("TA_VWAP_PERIOD", int), "VOL_SPIKE_RATIO": ("TA_VOL_SPIKE", float),
+                "SL_ATR_MULT": ("TA_SL_ATR_MULT", float), "TP_ATR_MULT": ("TA_TP_ATR_MULT", float),
+                "SR_WINDOW": ("TA_SR_WINDOW", int), "CONFIDENCE_MIN": ("HC_CONF_MIN", float),
+            }
+            results = []
+            for part in cmd.split(","):
+                part = part.strip()
+                if "=" not in part: continue
+                key, val = part.split("=", 1)
+                key = key.strip().upper()
+                if key in param_map:
+                    var_name, cast = param_map[key]
+                    try:
+                        new_val = cast(val.strip())
+                        globals()[var_name] = new_val
+                        results.append(f"{key}={new_val}")
+                    except ValueError:
+                        results.append(f"{key}: invalid value '{val}'")
+                else:
+                    results.append(f"{key}: unknown (available: {', '.join(sorted(param_map.keys()))})")
+            if not results: return f"Format: param=value. Available: {', '.join(sorted(param_map.keys()))}"
+            return "Updated: " + ", ".join(results)
+
+        def tool_ta_config(_):
+            """Show current TA configuration."""
+            return (f"RSI: period={TA_RSI_PERIOD} oversold={TA_RSI_OVERSOLD} overbought={TA_RSI_OVERBOUGHT}\n"
+                    f"MACD: fast={TA_MACD_FAST} slow={TA_MACD_SLOW} signal={TA_MACD_SIGNAL}\n"
+                    f"Bollinger: period={TA_BB_PERIOD} stddev={TA_BB_STDDEV}\n"
+                    f"Supertrend: period={TA_ST_PERIOD} multiplier={TA_ST_MULT}\n"
+                    f"EMA: short={TA_EMA_SHORT} mid={TA_EMA_MID} long={TA_EMA_LONG}\n"
+                    f"ATR: period={TA_ATR_PERIOD}\n"
+                    f"VWAP: period={TA_VWAP_PERIOD}\n"
+                    f"Volume spike: ratio={TA_VOL_SPIKE}x\n"
+                    f"SL: {TA_SL_ATR_MULT}x ATR | TP: {TA_TP_ATR_MULT}x ATR\n"
+                    f"Support/Resistance: window={TA_SR_WINDOW}\n"
+                    f"Confidence threshold: {HC_CONF_MIN}")
+
+        tools.register("set_ta_config",   "Change TA parameters. Input: param=value,... (e.g. RSI_PERIOD=21, SL_ATR_MULT=1.5, SUPERTREND_MULT=2)", tool_set_ta_config)
+        tools.register("ta_config",       "Show current TA configuration parameters", tool_ta_config)
 
     return tools
 

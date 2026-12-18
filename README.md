@@ -172,7 +172,7 @@ Task arrives → Rule engine check → (fast path: direct tool execution)
 4. **ReAct loop** thinks autonomously for complex tasks — up to 12 steps of Think → Act → Observe
 5. **Proactive monitoring** — rechecks LLM availability every 60s, auto-switches when providers come online
 
-### Built-in Tools (33)
+### Built-in Tools (35)
 
 | Tool | Description |
 |------|-------------|
@@ -209,6 +209,8 @@ Task arrives → Rule engine check → (fast path: direct tool execution)
 | `close_position` | Close an open position |
 | `trade_history` | View past trades |
 | `watchlist` | Manage stock watchlist |
+| `set_ta_config` | Change TA parameters at runtime |
+| `ta_config` | Show current TA configuration |
 
 ### Voice I/O (Multi-Language)
 
@@ -325,6 +327,63 @@ User: "Place the trade"
 → Uses place_order: BUY|RELIANCE|20|2410|2510
 → "✅ PAPER BUY RELIANCE x20 @ ₹2,450.00 | SL: ₹2,410.00 | Target: ₹2,510.00"
 ```
+
+**All TA parameters are configurable** — via env vars or at runtime with `set_ta_config`:
+
+```bash
+# Env vars (set before starting)
+HC_RSI_PERIOD=14          HC_RSI_OVERSOLD=30       HC_RSI_OVERBOUGHT=70
+HC_MACD_FAST=12           HC_MACD_SLOW=26          HC_MACD_SIGNAL=9
+HC_BB_PERIOD=20           HC_BB_STDDEV=2
+HC_SUPERTREND_PERIOD=10   HC_SUPERTREND_MULT=3
+HC_EMA_SHORT=20           HC_EMA_MID=50            HC_EMA_LONG=200
+HC_ATR_PERIOD=14          HC_VWAP_PERIOD=20        HC_VOL_SPIKE_RATIO=1.5
+HC_SL_ATR_MULT=2          HC_TP_ATR_MULT=3         HC_SR_WINDOW=20
+
+# Runtime changes via agent tool
+set_ta_config RSI_PERIOD=21, SUPERTREND_MULT=2, SL_ATR_MULT=1.5, CONFIDENCE_MIN=0.8
+```
+
+**Candle pattern detection (built-in):**
+Open=Low, Open=High, Doji, Hammer, Hanging Man, Inverted Hammer, Shooting Star, Bullish/Bearish Engulfing, Morning/Evening Star, Three White Soldiers, Three Black Crows
+
+**Custom strategies** — define your own rules in a JSON file:
+
+```bash
+export HC_STRATEGIES_FILE=/path/to/strategies.json
+```
+
+```json
+[
+  {
+    "name": "Open=Low RSI Reversal",
+    "conditions": [
+      {"indicator": "open_eq_low", "op": "==", "value": true},
+      {"indicator": "rsi", "op": "<", "value": 35},
+      {"indicator": "vol_spike", "op": "==", "value": true}
+    ],
+    "signal": "BUY"
+  },
+  {
+    "name": "Open=High Breakdown",
+    "conditions": [
+      {"indicator": "open_eq_high", "op": "==", "value": true},
+      {"indicator": "supertrend", "op": "==", "value": "SELL"}
+    ],
+    "signal": "SELL"
+  },
+  {
+    "name": "Bullish Engulfing at Support",
+    "conditions": [
+      {"indicator": "candle", "op": "==", "value": "engulfing"},
+      {"indicator": "rsi", "op": "<", "value": 40}
+    ],
+    "signal": "BUY"
+  }
+]
+```
+
+Available indicators for custom strategies: `rsi`, `macd_hist`, `supertrend`, `ema_short`, `ema_mid`, `ema_long`, `vwap`, `bb_upper`, `bb_mid`, `bb_lower`, `atr`, `price`, `volume`, `avg_volume`, `support`, `resistance`, `52w_high`, `52w_low`, `open_eq_low`, `open_eq_high`, `vol_spike`, `candle`
 
 Trading works with zero external deps (uses Yahoo Finance direct API). Install `yfinance` for enhanced reliability.
 
