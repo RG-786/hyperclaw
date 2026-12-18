@@ -437,6 +437,86 @@ class SkillEngine:
         self.conn.commit()
 
 
+# ═══ CRON EXPRESSION PARSER ══════════════════════════════════════════════════
+
+class CronExpr:
+    """Standard 5-field cron: minute hour dom month dow"""
+
+    DAY_MAP = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
+    MON_MAP = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+               "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+    SPECIALS = {
+        "@yearly":   "0 0 1 1 *",   "@annually": "0 0 1 1 *",
+        "@monthly":  "0 0 1 * *",   "@weekly":   "0 0 * * 0",
+        "@daily":    "0 0 * * *",   "@midnight": "0 0 * * *",
+        "@hourly":   "0 * * * *",
+    }
+
+    def __init__(self, expr):
+        expr = self.SPECIALS.get(expr.strip().lower(), expr.strip())
+        parts = expr.split()
+        if len(parts) != 5:
+            raise ValueError(f"Cron needs 5 fields: minute hour dom month dow. Got: {expr}")
+        self.minute = self._parse(parts[0], 0, 59)
+        self.hour   = self._parse(parts[1], 0, 23)
+        self.dom    = self._parse(parts[2], 1, 31)
+        self.month  = self._parse(parts[3], 1, 12, self.MON_MAP)
+        self.dow    = self._parse(parts[4], 0, 6, self.DAY_MAP)
+        self.expr   = expr
+
+    def _parse(self, field, lo, hi, names=None):
+        vals = set()
+        for token in field.split(","):
+            t = token.strip().lower()
+            if names:
+                for n, v in names.items():
+                    t = t.replace(n, str(v))
+            if t == "*":
+                vals.update(range(lo, hi + 1))
+            elif t.startswith("*/"):
+                step = int(t[2:])
+                vals.update(range(lo, hi + 1, step))
+            elif "/" in t:
+                base, step = t.split("/", 1)
+                vals.update(range(int(base), hi + 1, int(step)))
+            elif "-" in t:
+                a, b = t.split("-", 1)
+                vals.update(range(int(a), int(b) + 1))
+            else:
+                vals.add(int(t))
+        return vals
+
+    def _py_dow(self):
+        """Convert cron dow (0=Sun) to Python weekday (0=Mon)."""
+        m = {0: 6, 1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5}
+        return {m[d] for d in self.dow if d in m}
+
+    def next_after(self, dt=None):
+        """Find next datetime matching this cron, searching up to 1 year."""
+        from datetime import timedelta
+        dt = (dt or datetime.now()).replace(second=0, microsecond=0) + timedelta(minutes=1)
+        py_dow = self._py_dow()
+
+        for _ in range(525960):
+            if dt.month not in self.month:
+                if dt.month == 12:
+                    dt = dt.replace(year=dt.year + 1, month=1, day=1, hour=0, minute=0)
+                else:
+                    dt = dt.replace(month=dt.month + 1, day=1, hour=0, minute=0)
+                continue
+            if dt.day not in self.dom or dt.weekday() not in py_dow:
+                dt = (dt + timedelta(days=1)).replace(hour=0, minute=0)
+                continue
+            if dt.hour not in self.hour:
+                dt = (dt + timedelta(hours=1)).replace(minute=0)
+                continue
+            if dt.minute not in self.minute:
+                dt += timedelta(minutes=1)
+                continue
+            return dt
+        return None
+
+
 # ═══ SCHEDULER ═══════════════════════════════════════════════════════════════
 
 class Scheduler:
@@ -449,31 +529,47 @@ class Scheduler:
             name TEXT NOT NULL,
             task_type TEXT NOT NULL,
             payload TEXT NOT NULL,
-            interval_sec INTEGER NOT NULL,
+            interval_sec INTEGER DEFAULT 0,
             next_run TEXT NOT NULL,
             enabled INTEGER DEFAULT 1,
-            run_count INTEGER DEFAULT 0)""")
+            run_count INTEGER DEFAULT 0,
+            cron_expr TEXT DEFAULT NULL,
+            schedule_str TEXT DEFAULT '')""")
+        try: conn.execute("ALTER TABLE scheduled_tasks ADD COLUMN cron_expr TEXT DEFAULT NULL")
+        except Exception: pass
+        try: conn.execute("ALTER TABLE scheduled_tasks ADD COLUMN schedule_str TEXT DEFAULT ''")
+        except Exception: pass
         conn.commit()
 
-    def add(self, name, task_type, payload, interval_str):
-        seconds = self._parse_interval(interval_str)
-        if not seconds:
-            return f"Invalid interval: {interval_str}. Use: 30s, 5m, 1h, 1d"
-        next_run = datetime.now().isoformat()
+    def add(self, name, task_type, payload, schedule_str):
+        schedule_str = schedule_str.strip()
+        interval_sec, cron_expr, next_run = self._parse_schedule(schedule_str)
+
+        if interval_sec is None and cron_expr is None:
+            return (f"Invalid schedule: '{schedule_str}'\n"
+                    f"  Intervals: 30s, 5m, 1h, 6h, 1d, 7d\n"
+                    f"  Cron:      0 9 * * MON-FRI  (minute hour dom month dow)\n"
+                    f"  Shortcuts: @hourly @daily @weekly @monthly @yearly\n"
+                    f"  Time:      9:00  14:30  9:00/MON-FRI")
+
         self.conn.execute(
-            """INSERT INTO scheduled_tasks(agent_id,name,task_type,payload,interval_sec,next_run)
-               VALUES(?,?,?,?,?,?)""",
-            (self.agent_id, name, task_type, payload, seconds, next_run))
+            """INSERT INTO scheduled_tasks(agent_id,name,task_type,payload,interval_sec,next_run,cron_expr,schedule_str)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (self.agent_id, name, task_type, payload,
+             interval_sec or 0, next_run, cron_expr, schedule_str))
         self.conn.commit()
-        return f"Scheduled '{name}': {task_type} every {interval_str}"
+        return f"Scheduled '{name}': {task_type} [{schedule_str}] — next run: {next_run}"
 
     def list_all(self):
         rows = self.conn.execute(
-            "SELECT name,task_type,interval_sec,next_run,enabled,run_count FROM scheduled_tasks WHERE agent_id=?",
+            "SELECT name,task_type,schedule_str,cron_expr,interval_sec,next_run,enabled,run_count FROM scheduled_tasks WHERE agent_id=?",
             (self.agent_id,)).fetchall()
-        return [{"name": r["name"], "type": r["task_type"],
-                 "every": f"{r['interval_sec']}s", "next": r["next_run"],
-                 "on": bool(r["enabled"]), "runs": r["run_count"]} for r in rows]
+        result = []
+        for r in rows:
+            sched = r["schedule_str"] or r["cron_expr"] or f"{r['interval_sec']}s"
+            result.append({"name": r["name"], "type": r["task_type"], "schedule": sched,
+                           "next": r["next_run"], "on": bool(r["enabled"]), "runs": r["run_count"]})
+        return result
 
     def cancel(self, name):
         self.conn.execute("DELETE FROM scheduled_tasks WHERE agent_id=? AND name=?",
@@ -484,25 +580,77 @@ class Scheduler:
     def get_due(self):
         now = datetime.now().isoformat()
         return self.conn.execute(
-            "SELECT id,task_type,payload,name FROM scheduled_tasks WHERE agent_id=? AND enabled=1 AND next_run<=?",
+            "SELECT id,task_type,payload,name,cron_expr,interval_sec FROM scheduled_tasks WHERE agent_id=? AND enabled=1 AND next_run<=?",
             (self.agent_id, now)).fetchall()
 
-    def mark_run(self, task_id, interval_sec):
+    def mark_run(self, task):
         from datetime import timedelta
-        next_run = (datetime.now() + timedelta(seconds=interval_sec)).isoformat()
+        cron = task["cron_expr"] if "cron_expr" in task.keys() else None
+        if cron:
+            try:
+                nxt = CronExpr(cron).next_after()
+                next_run = nxt.isoformat() if nxt else (datetime.now() + timedelta(hours=1)).isoformat()
+            except Exception:
+                next_run = (datetime.now() + timedelta(hours=1)).isoformat()
+        else:
+            interval = task["interval_sec"] if "interval_sec" in task.keys() else 3600
+            next_run = (datetime.now() + timedelta(seconds=interval or 3600)).isoformat()
         self.conn.execute(
             "UPDATE scheduled_tasks SET next_run=?,run_count=run_count+1 WHERE id=?",
-            (next_run, task_id))
+            (next_run, task["id"]))
         self.conn.commit()
 
-    def _parse_interval(self, s):
-        s = s.strip().lower()
-        m = re.match(r'^(\d+)\s*(s|sec|m|min|h|hr|hour|d|day)s?$', s)
-        if not m: return None
-        val, unit = int(m.group(1)), m.group(2)
-        mult = {"s": 1, "sec": 1, "m": 60, "min": 60,
-                "h": 3600, "hr": 3600, "hour": 3600, "d": 86400, "day": 86400}
-        return val * mult.get(unit, 1)
+    def _parse_schedule(self, s):
+        """Returns (interval_sec, cron_expr, next_run) — one of first two will be set."""
+        from datetime import timedelta
+        raw = s.strip()
+        low = raw.lower()
+
+        # 1. Check simple interval: 30s, 5m, 1h, 1d, 7d
+        m = re.match(r'^(\d+)\s*(s|sec|m|min|h|hr|hour|d|day)s?$', low)
+        if m:
+            val, unit = int(m.group(1)), m.group(2)
+            mult = {"s": 1, "sec": 1, "m": 60, "min": 60,
+                    "h": 3600, "hr": 3600, "hour": 3600, "d": 86400, "day": 86400}
+            sec = val * mult.get(unit, 1)
+            return sec, None, datetime.now().isoformat()
+
+        # 2. Check @ shortcuts
+        if low in CronExpr.SPECIALS:
+            cron = CronExpr(low)
+            nxt = cron.next_after()
+            return None, cron.expr, nxt.isoformat() if nxt else datetime.now().isoformat()
+
+        # 3. Check time-of-day: "9:00" or "14:30" or "9:00/MON-FRI"
+        tm = re.match(r'^(\d{1,2}):(\d{2})(?:\s*/\s*(.+))?$', raw)
+        if tm:
+            h, mi, days = tm.group(1), tm.group(2), tm.group(3)
+            dow = days.strip() if days else "*"
+            expr = f"{mi} {h} * * {dow}"
+            try:
+                cron = CronExpr(expr)
+                nxt = cron.next_after()
+                return None, cron.expr, nxt.isoformat() if nxt else datetime.now().isoformat()
+            except Exception:
+                pass
+
+        # 4. Check "every X" pattern: "every 5 minutes", "every 2 hours"
+        ev = re.match(r'^every\s+(\d+)\s*(second|minute|hour|day|week)s?$', low)
+        if ev:
+            val, unit = int(ev.group(1)), ev.group(2)
+            mult = {"second": 1, "minute": 60, "hour": 3600, "day": 86400, "week": 604800}
+            sec = val * mult.get(unit, 1)
+            return sec, None, datetime.now().isoformat()
+
+        # 5. Try as full cron expression
+        try:
+            cron = CronExpr(raw)
+            nxt = cron.next_after()
+            return None, cron.expr, nxt.isoformat() if nxt else datetime.now().isoformat()
+        except Exception:
+            pass
+
+        return None, None, None
 
 
 # ═══ TOOLS ═══════════════════════════════════════════════════════════════════
@@ -626,7 +774,7 @@ def build_tools(conn, memory, skills, scheduler):
     def tool_list_schedules(_):
         all_sched = scheduler.list_all()
         if not all_sched: return "(no scheduled tasks)"
-        return "\n".join(f"  {s['name']}: {s['type']} every {s['every']} (runs: {s['runs']})" for s in all_sched)
+        return "\n".join(f"  {s['name']}: {s['type']} [{s['schedule']}] next={s['next']} (runs: {s['runs']})" for s in all_sched)
 
     def tool_cancel_schedule(name):
         return scheduler.cancel(name.strip())
@@ -684,7 +832,7 @@ def build_tools(conn, memory, skills, scheduler):
     tools.register("search_history",  "Search past task history (FTS). Input: query", tool_search_history)
     tools.register("create_skill",    "Save a learned skill. Input: name|description|steps_json", tool_create_skill)
     tools.register("list_skills",     "Show all learned skills", tool_list_skills)
-    tools.register("schedule",        "Schedule recurring task. Input: name|type|payload|interval", tool_schedule)
+    tools.register("schedule",        "Schedule recurring task. Input: name|type|payload|schedule (5m, 1h, @daily, 9:00, 0 9 * * MON-FRI)", tool_schedule)
     tools.register("list_schedules",  "Show scheduled tasks", tool_list_schedules)
     tools.register("cancel_schedule", "Cancel a scheduled task. Input: name", tool_cancel_schedule)
     tools.register("delegate",        "Send task to agent. Input: agent_id|type|payload", tool_delegate)
@@ -894,10 +1042,8 @@ Use "finish" action when done. After complex multi-step tasks, consider using cr
         due = self.scheduler.get_due()
         for task in due:
             print(f"[{self.agent_id}] Scheduled: {task['name']}", flush=True)
-            result = self.process(task["task_type"], task["payload"])
-            self.scheduler.mark_run(task["id"],
-                self.conn.execute("SELECT interval_sec FROM scheduled_tasks WHERE id=?",
-                                  (task["id"],)).fetchone()["interval_sec"])
+            self.process(task["task_type"], task["payload"])
+            self.scheduler.mark_run(task)
 
     def proactive_check(self):
         if self.chain and not self.chain.active:

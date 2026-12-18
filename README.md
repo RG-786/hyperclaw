@@ -213,11 +213,30 @@ Dangerous commands are automatically blocked before execution:
 - System: `shutdown`, `reboot`, `chmod 777 /`
 - Injection: `curl | sh`, `eval(input())`
 
-### Scheduled Tasks
+### Scheduled Tasks (Full Cron Support)
 
-Agents can schedule recurring jobs with natural language intervals:
-- `schedule|health-check|shell|ping google.com|5m` — every 5 minutes
-- `schedule|backup|shell|tar czf backup.tar.gz /data|1d` — daily
+Agents can schedule recurring jobs with any timeframe — simple intervals, cron expressions, time-of-day, or shortcuts:
+
+```bash
+# Simple intervals
+schedule|health-check|shell|ping google.com|5m
+schedule|backup|shell|tar czf backup.tar.gz /data|1d
+schedule|cleanup|shell|find /tmp -mtime +7 -delete|every 6 hours
+
+# Cron expressions (minute hour dom month dow)
+schedule|morning-report|summarize|Generate status report|0 9 * * *
+schedule|weekday-sync|shell|rsync -a /data /backup|0 8 * * MON-FRI
+schedule|monthly-audit|analyze|Run security audit|0 0 1 * *
+
+# Time-of-day
+schedule|standup|summarize|Daily standup summary|9:00
+schedule|weekday-alert|shell|check-services.sh|14:30/MON-FRI
+
+# Shortcuts
+schedule|hourly-ping|shell|curl http://mysite.com/health|@hourly
+schedule|daily-backup|shell|backup.sh|@daily
+schedule|weekly-report|analyze|Weekly metrics|@weekly
+```
 
 ### Context Compression
 
