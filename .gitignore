@@ -1,0 +1,36 @@
+# Runtime artifacts
+queue.db
+queue.db-shm
+queue.db-wal
+gateway.pid
+*.pid
+
+# Logs
+logs/*
+!logs/.gitkeep
+
+# Build binaries
+bin/*
+!bin/.gitkeep
+
+# Rust build artifacts
+src/listener/target/
+
+# Go build cache
+src/gateway/hc-gateway
+
+# Config secrets
+config/.env
+
+# Agent runtime data
+agents/*/workspace/
+agents/*/logs/
+agents/*/*.pid
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

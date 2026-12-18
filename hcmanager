@@ -19,6 +19,8 @@ warn() { echo -e "${YELLOW}[⚠]${RESET} $*"; }
 err()  { echo -e "${RED}[✘]${RESET} $*" >&2; }
 info() { echo -e "${CYAN}[ℹ]${RESET} $*"; }
 
+sql_escape() { printf '%s' "${1//\'/\'\'}"; }
+
 load_env() {
   [[ -f "$ENV_FILE" ]] && source "$ENV_FILE" || true
 }
@@ -72,7 +74,7 @@ cmd_start() {
 
   echo "started" > "$pid_file"
   sqlite3 "$DB_PATH" \
-    "UPDATE agents SET status='running', container='${cname}', last_seen=datetime('now') WHERE id='${agent_id}';"
+    "UPDATE agents SET status='running', container='$(sql_escape "$cname")', last_seen=datetime('now') WHERE id='$(sql_escape "$agent_id")';"
 
   log "Agent ${agent_id} started → container: ${cname}"
 }
@@ -87,7 +89,7 @@ cmd_stop() {
   docker stop "$cname" 2>/dev/null && docker rm "$cname" 2>/dev/null || true
   rm -f "${AGENTS_DIR}/${agent_id}/agent.pid"
   sqlite3 "$DB_PATH" \
-    "UPDATE agents SET status='stopped', container=NULL WHERE id='${agent_id}';"
+    "UPDATE agents SET status='stopped', container=NULL WHERE id='$(sql_escape "$agent_id")';"
   log "Agent ${agent_id} stopped."
 }
 
@@ -139,7 +141,7 @@ cmd_send() {
   [[ -z "$from" || -z "$to" ]] && { err "Usage: hcmanager send <from> <to> [type] [payload]"; exit 1; }
   local id
   id=$(sqlite3 "$DB_PATH" \
-    "INSERT INTO message_queue(from_agent,to_agent,task_type,payload) VALUES('${from}','${to}','${type}','${payload}'); SELECT last_insert_rowid();")
+    "INSERT INTO message_queue(from_agent,to_agent,task_type,payload) VALUES('$(sql_escape "$from")','$(sql_escape "$to")','$(sql_escape "$type")','$(sql_escape "$payload")'); SELECT last_insert_rowid();")
   log "Message queued → ID=${id} from=${from} to=${to} type=${type}"
 }
 
@@ -149,10 +151,10 @@ cmd_handoff() {
   if [[ -z "$task_id" ]]; then
     # Create new task for handoff
     task_id=$(sqlite3 "$DB_PATH" \
-      "INSERT INTO message_queue(from_agent,to_agent,task_type,payload) VALUES('${from}','${to}','handoff','Handoff task'); SELECT last_insert_rowid();")
+      "INSERT INTO message_queue(from_agent,to_agent,task_type,payload) VALUES('$(sql_escape "$from")','$(sql_escape "$to")','handoff','Handoff task'); SELECT last_insert_rowid();")
   fi
   sqlite3 "$DB_PATH" \
-    "INSERT INTO handoffs(from_agent,to_agent,task_id,reason) VALUES('${from}','${to}',${task_id},'${reason}');"
+    "INSERT INTO handoffs(from_agent,to_agent,task_id,reason) VALUES('$(sql_escape "$from")','$(sql_escape "$to")','$(sql_escape "$task_id")','$(sql_escape "$reason")');"
   log "Handoff recorded: ${from} → ${to} (task ${task_id}, reason: ${reason})"
 }
 

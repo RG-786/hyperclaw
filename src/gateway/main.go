@@ -1,13 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -58,9 +58,16 @@ func sendTelegram(token, chatID, text string) error {
 		return nil
 	}
 	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", token)
-	body := fmt.Sprintf(`{"chat_id":"%s","text":"%s","parse_mode":"Markdown"}`,
-		chatID, strings.ReplaceAll(text, `"`, `\"`))
-	resp, err := http.Post(url, "application/json", strings.NewReader(body))
+	payload := struct {
+		ChatID    string `json:"chat_id"`
+		Text      string `json:"text"`
+		ParseMode string `json:"parse_mode"`
+	}{chatID, text, "Markdown"}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	resp, err := http.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -72,8 +79,14 @@ func sendDiscord(webhookURL, text string) error {
 	if webhookURL == "" {
 		return nil
 	}
-	payload := fmt.Sprintf(`{"content": "%s"}`, strings.ReplaceAll(text, `"`, `\"`))
-	resp, err := http.Post(webhookURL, "application/json", strings.NewReader(payload))
+	payload := struct {
+		Content string `json:"content"`
+	}{text}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	resp, err := http.Post(webhookURL, "application/json", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
