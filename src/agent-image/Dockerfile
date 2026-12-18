@@ -5,6 +5,7 @@ LABEL maintainer="HyperClaw" \
       version="4.0"
 
 ARG ENABLE_VOICE=false
+ARG ENABLE_TRADING=false
 
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
@@ -23,6 +24,9 @@ COPY --chown=agent:agent agent_runner.py /workspace/agent_runner.py
 
 RUN if [ "$ENABLE_VOICE" = "true" ]; then \
       pip install --no-cache-dir faster-whisper edge-tts; \
+    fi && \
+    if [ "$ENABLE_TRADING" = "true" ]; then \
+      pip install --no-cache-dir yfinance; \
     fi
 
 ENV PYTHONUNBUFFERED=1 \
@@ -35,6 +39,12 @@ ENV PYTHONUNBUFFERED=1 \
     WORKSPACE="/workspace/agent" \
     HC_VOICE="auto" \
     HC_VOICE_LANG="auto" \
-    HC_WHISPER_MODEL="base"
+    HC_WHISPER_MODEL="base" \
+    HC_TRADING="auto" \
+    HC_BROKER="paper" \
+    HC_PAPER_CAPITAL="100000" \
+    HC_MAX_POSITION_PCT="5" \
+    HC_DAILY_LOSS_CAP="5000" \
+    HC_CONFIDENCE_MIN="0.7"
 
 ENTRYPOINT ["python", "-u", "/workspace/agent_runner.py"]

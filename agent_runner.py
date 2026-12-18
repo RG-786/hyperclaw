@@ -50,6 +50,17 @@ VOICE_ENABLED = os.environ.get("HC_VOICE", "auto")  # auto, on, off
 VOICE_LANG    = os.environ.get("HC_VOICE_LANG", "auto")  # auto-detect, or: ta, ml, te, kn, hi, en
 VOICE_MODEL   = os.environ.get("HC_WHISPER_MODEL", "base")  # tiny, base, small, medium, large
 
+# Trading config
+TRADING_ENABLED  = os.environ.get("HC_TRADING", "auto")  # auto, on, off
+HC_BROKER        = os.environ.get("HC_BROKER", "paper")   # paper, dhan, angel, zerodha, kotak
+HC_BROKER_KEY    = os.environ.get("HC_BROKER_KEY", "")
+HC_BROKER_SECRET = os.environ.get("HC_BROKER_SECRET", "")
+HC_BROKER_TOTP   = os.environ.get("HC_BROKER_TOTP", "")
+HC_PAPER_CAPITAL = float(os.environ.get("HC_PAPER_CAPITAL", "100000"))
+HC_MAX_POS_PCT   = float(os.environ.get("HC_MAX_POSITION_PCT", "5"))
+HC_DAILY_LOSS    = float(os.environ.get("HC_DAILY_LOSS_CAP", "5000"))
+HC_CONF_MIN      = float(os.environ.get("HC_CONFIDENCE_MIN", "0.7"))
+
 running = True
 
 def signal_handler(sig, frame):
@@ -300,6 +311,654 @@ $r.RecognizeAsyncStop()
         stt = f"Whisper ({VOICE_MODEL})" if self.has_stt else "off"
         tts = "edge-tts" if self._edge_tts else ("native" if self.has_tts else "off")
         return f"STT: {stt} | TTS: {tts}"
+
+
+# ═══ TRADING ENGINE (Indian Markets — pip install yfinance for enhanced data)
+
+NIFTY_50 = [
+    "RELIANCE","TCS","HDFCBANK","INFY","ICICIBANK","HINDUNILVR","SBIN",
+    "BHARTIARTL","ITC","KOTAKBANK","LT","AXISBANK","BAJFINANCE","ASIANPAINT",
+    "MARUTI","TITAN","SUNPHARMA","HCLTECH","ULTRACEMCO","WIPRO","NESTLEIND",
+    "POWERGRID","NTPC","TECHM","TATAMOTORS","INDUSINDBK","BAJAJFINSV","ONGC",
+    "JSWSTEEL","TATASTEEL","ADANIENT","ADANIPORTS","DIVISLAB","COALINDIA",
+    "GRASIM","CIPLA","BPCL","APOLLOHOSP","DRREDDY","EICHERMOT","TATACONSUM",
+    "HEROMOTOCO","SBILIFE","BRITANNIA","BAJAJ-AUTO","LTIM","HINDALCO",
+    "HDFCLIFE","UPL",
+]
+NIFTY_BANK = [
+    "HDFCBANK","ICICIBANK","KOTAKBANK","AXISBANK","SBIN","INDUSINDBK",
+    "BANDHANBNK","FEDERALBNK","IDFCFIRSTB","PNB","AUBANK","BANKBARODA",
+]
+
+
+# ── Pure-Python Technical Analysis (zero deps) ──────────────────────────────
+
+def _ta_ema(data, n):
+    if len(data) < n: return data[:]
+    k = 2 / (n + 1)
+    out = [sum(data[:n]) / n]
+    for v in data[n:]: out.append(v * k + out[-1] * (1 - k))
+    return out
+
+def _ta_rsi(closes, n=14):
+    if len(closes) < n + 1: return None
+    d = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    ag = sum(max(x, 0) for x in d[:n]) / n
+    al = sum(max(-x, 0) for x in d[:n]) / n
+    for i in range(n, len(d)):
+        ag = (ag * (n - 1) + max(d[i], 0)) / n
+        al = (al * (n - 1) + max(-d[i], 0)) / n
+    return 100 - 100 / (1 + ag / al) if al else 100
+
+def _ta_macd(closes, fast=12, slow=26, sig=9):
+    ef, es = _ta_ema(closes, fast), _ta_ema(closes, slow)
+    n = min(len(ef), len(es))
+    if n < 1: return None, None, None
+    ml = [ef[len(ef) - n + i] - es[len(es) - n + i] for i in range(n)]
+    sl = _ta_ema(ml, sig)
+    return ml[-1], sl[-1] if sl else None, (ml[-1] - sl[-1]) if sl else 0
+
+def _ta_bb(closes, n=20, k=2):
+    if len(closes) < n: return None, None, None
+    mid = sum(closes[-n:]) / n
+    std = (sum((c - mid) ** 2 for c in closes[-n:]) / n) ** 0.5
+    return mid + k * std, mid, mid - k * std
+
+def _ta_atr(highs, lows, closes, n=14):
+    if len(closes) < n + 1: return None
+    trs = [max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1]))
+           for i in range(1, len(closes))]
+    atr = sum(trs[:n]) / n
+    for tr in trs[n:]: atr = (atr * (n - 1) + tr) / n
+    return atr
+
+def _ta_supertrend(highs, lows, closes, n=10, m=3):
+    if len(closes) < n + 2: return None, None
+    trs = [max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1]))
+           for i in range(1, len(closes))]
+    atr = sum(trs[:n]) / n
+    atrs = [atr]
+    for tr in trs[n:]:
+        atr = (atr * (n - 1) + tr) / n
+        atrs.append(atr)
+    start = n
+    hl2 = (highs[start] + lows[start]) / 2
+    fu = hl2 + m * atrs[0]
+    fd = hl2 - m * atrs[0]
+    d = -1
+    st = fu
+    for i in range(1, len(atrs)):
+        idx = start + i
+        if idx >= len(closes): break
+        hl2 = (highs[idx] + lows[idx]) / 2
+        bu = hl2 + m * atrs[i]
+        bd = hl2 - m * atrs[i]
+        fu = bu if (bu < fu or closes[idx - 1] > fu) else fu
+        fd = bd if (bd > fd or closes[idx - 1] < fd) else fd
+        if d == -1:
+            if closes[idx] > fu: d, st = 1, fd
+            else: st = fu
+        else:
+            if closes[idx] < fd: d, st = -1, fu
+            else: st = fd
+    return ("BUY" if d == 1 else "SELL"), round(st, 2)
+
+def _ta_vwap(highs, lows, closes, volumes):
+    if not volumes or not any(v for v in volumes if v): return None
+    tv = sum((h + l + c) / 3 * v for h, l, c, v in zip(highs, lows, closes, volumes) if v)
+    vol = sum(v for v in volumes if v)
+    return tv / vol if vol else None
+
+def _ta_support_resistance(closes, window=20):
+    if len(closes) < window: return None, None
+    recent = closes[-window:]
+    return min(recent), max(recent)
+
+
+# ── Trading Engine ───────────────────────────────────────────────────────────
+
+class TradingEngine:
+    """Indian market analysis, signals, and trading with risk management."""
+
+    def __init__(self, conn, agent_id):
+        self.conn = conn
+        self.agent_id = agent_id
+        self.has_yfinance = False
+        self._yf = None
+        self._brokers = {}
+        self._init_db()
+        self._init_deps()
+
+    def _init_db(self):
+        self.conn.executescript("""
+            CREATE TABLE IF NOT EXISTS trades (
+                id INTEGER PRIMARY KEY, agent_id TEXT, symbol TEXT, side TEXT,
+                quantity INTEGER, price REAL, stoploss REAL, target REAL,
+                confidence REAL, broker TEXT, order_id TEXT,
+                status TEXT DEFAULT 'executed', pnl REAL DEFAULT 0,
+                reasoning TEXT, created_at TEXT DEFAULT (datetime('now')),
+                closed_at TEXT);
+            CREATE TABLE IF NOT EXISTS paper_portfolio (
+                id INTEGER PRIMARY KEY, agent_id TEXT, symbol TEXT UNIQUE,
+                quantity INTEGER, avg_price REAL, stoploss REAL, target REAL,
+                side TEXT DEFAULT 'BUY',
+                updated_at TEXT DEFAULT (datetime('now')));
+            CREATE TABLE IF NOT EXISTS watchlist (
+                id INTEGER PRIMARY KEY, agent_id TEXT, symbol TEXT,
+                notes TEXT, added_at TEXT DEFAULT (datetime('now')));
+        """)
+        self.conn.commit()
+
+    def _init_deps(self):
+        try:
+            import yfinance
+            self._yf = yfinance
+            self.has_yfinance = True
+        except ImportError:
+            pass
+        # Broker SDKs (all optional)
+        for name, mod in [("dhan", "dhanhq"), ("angel", "SmartApi"),
+                          ("zerodha", "kiteconnect"), ("kotak", "neo_api_client")]:
+            try:
+                self._brokers[name] = __import__(mod)
+            except ImportError:
+                pass
+
+    @property
+    def available(self):
+        return True  # always available — uses Yahoo Finance direct API as fallback
+
+    def _nse_symbol(self, sym):
+        sym = sym.strip().upper()
+        if "." not in sym: sym += ".NS"
+        return sym
+
+    def _fetch(self, symbol, period="3mo", interval="1d"):
+        sym = self._nse_symbol(symbol)
+        if self.has_yfinance:
+            return self._fetch_yfinance(sym, period, interval)
+        return self._fetch_yahoo_direct(sym, period, interval)
+
+    def _fetch_yfinance(self, sym, period, interval):
+        t = self._yf.Ticker(sym)
+        df = t.history(period=period, interval=interval)
+        if df.empty: return None
+        return {
+            "symbol": sym, "timestamps": [str(d) for d in df.index],
+            "open": df["Open"].tolist(), "high": df["High"].tolist(),
+            "low": df["Low"].tolist(), "close": df["Close"].tolist(),
+            "volume": df["Volume"].tolist(),
+            "price": df["Close"].iloc[-1], "prev_close": df["Close"].iloc[-2] if len(df) > 1 else df["Close"].iloc[-1],
+        }
+
+    def _fetch_yahoo_direct(self, sym, period, interval):
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(sym)}?range={period}&interval={interval}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read())
+        except Exception as e:
+            return None
+        res = data.get("chart", {}).get("result", [{}])[0]
+        meta = res.get("meta", {})
+        q = res.get("indicators", {}).get("quote", [{}])[0]
+        return {
+            "symbol": meta.get("symbol", sym),
+            "timestamps": res.get("timestamp", []),
+            "open": q.get("open", []), "high": q.get("high", []),
+            "low": q.get("low", []), "close": q.get("close", []),
+            "volume": q.get("volume", []),
+            "price": meta.get("regularMarketPrice", 0),
+            "prev_close": meta.get("chartPreviousClose", 0),
+        }
+
+    def _fetch_batch(self, symbols):
+        syms = [self._nse_symbol(s) for s in symbols]
+        url = "https://query1.finance.yahoo.com/v7/finance/quote?symbols=" + ",".join(urllib.parse.quote(s) for s in syms)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = json.loads(r.read())
+            return data.get("quoteResponse", {}).get("result", [])
+        except Exception:
+            return []
+
+    def _clean(self, lst):
+        return [x for x in lst if x is not None]
+
+    def _market_open(self):
+        try:
+            from datetime import timezone, timedelta
+            ist = timezone(timedelta(hours=5, minutes=30))
+            now = datetime.now(ist)
+            if now.weekday() >= 5: return False
+            t = now.hour * 60 + now.minute
+            return 555 <= t <= 930  # 9:15 to 15:30
+        except Exception:
+            return True
+
+    # ── Public API ──
+
+    def quote(self, symbol):
+        data = self._fetch(symbol, period="5d", interval="1d")
+        if not data: return f"Could not fetch data for {symbol}"
+        price = data["price"]
+        prev = data["prev_close"]
+        chg = price - prev if prev else 0
+        pct = (chg / prev * 100) if prev else 0
+        closes = self._clean(data["close"])
+        volumes = self._clean(data["volume"])
+        mkt = "OPEN" if self._market_open() else "CLOSED"
+        return (f"{symbol.upper()} | ₹{price:.2f} | {'+' if chg >= 0 else ''}{chg:.2f} ({pct:+.2f}%) | "
+                f"Vol: {volumes[-1]:,.0f} | Market: {mkt}")
+
+    def history(self, symbol, days=30):
+        period = f"{days}d" if days <= 30 else ("3mo" if days <= 90 else ("6mo" if days <= 180 else "1y"))
+        data = self._fetch(symbol, period=period)
+        if not data: return f"No data for {symbol}"
+        lines = [f"{'Date':>12} {'Open':>10} {'High':>10} {'Low':>10} {'Close':>10} {'Volume':>12}"]
+        ts = data["timestamps"]
+        for i in range(max(0, len(ts) - days), len(ts)):
+            dt = str(ts[i])[:10] if isinstance(ts[i], str) else datetime.fromtimestamp(ts[i]).strftime("%Y-%m-%d") if ts[i] else "?"
+            o = data["open"][i] or 0
+            h = data["high"][i] or 0
+            l = data["low"][i] or 0
+            c = data["close"][i] or 0
+            v = data["volume"][i] or 0
+            lines.append(f"{dt:>12} {o:>10.2f} {h:>10.2f} {l:>10.2f} {c:>10.2f} {v:>12,.0f}")
+        return "\n".join(lines)
+
+    def analyze(self, symbol):
+        data = self._fetch(symbol, period="6mo")
+        if not data: return f"No data for {symbol}"
+        c = self._clean(data["close"])
+        h = self._clean(data["high"])
+        l = self._clean(data["low"])
+        v = self._clean(data["volume"])
+        if len(c) < 30: return f"Insufficient data for {symbol} ({len(c)} days)"
+        ind = {}
+        ind["price"] = c[-1]
+        ind["rsi"] = _ta_rsi(c)
+        ind["macd"], ind["macd_sig"], ind["macd_hist"] = _ta_macd(c)
+        ind["bb_upper"], ind["bb_mid"], ind["bb_lower"] = _ta_bb(c)
+        st_dir, st_lvl = _ta_supertrend(h, l, c) or (None, None)
+        ind["supertrend"], ind["st_level"] = st_dir, st_lvl
+        ind["vwap"] = _ta_vwap(h[-20:], l[-20:], c[-20:], v[-20:])
+        ind["ema_20"] = _ta_ema(c, 20)[-1] if len(c) >= 20 else None
+        ind["ema_50"] = _ta_ema(c, 50)[-1] if len(c) >= 50 else None
+        ind["ema_200"] = _ta_ema(c, 200)[-1] if len(c) >= 200 else None
+        ind["atr"] = _ta_atr(h, l, c)
+        ind["volume"] = v[-1] if v else 0
+        ind["avg_volume"] = sum(v[-20:]) / min(len(v), 20) if v else 0
+        ind["support"], ind["resistance"] = _ta_support_resistance(c)
+        ind["52w_high"] = max(c) if c else 0
+        ind["52w_low"] = min(c) if c else 0
+
+        lines = [f"═══ Technical Analysis: {symbol.upper()} ═══",
+                 f"Price: ₹{ind['price']:.2f}"]
+        def fmt(label, val, suffix=""): return f"  {label}: {val:.2f}{suffix}" if val else f"  {label}: N/A"
+        lines.append(fmt("RSI(14)", ind["rsi"]))
+        if ind["rsi"]:
+            if ind["rsi"] < 30: lines.append("    → OVERSOLD (bullish)")
+            elif ind["rsi"] > 70: lines.append("    → OVERBOUGHT (bearish)")
+        lines.append(fmt("MACD", ind["macd"]))
+        lines.append(fmt("MACD Signal", ind["macd_sig"]))
+        lines.append(fmt("MACD Histogram", ind["macd_hist"]))
+        if ind["macd_hist"]:
+            lines.append(f"    → {'BULLISH' if ind['macd_hist'] > 0 else 'BEARISH'} momentum")
+        lines.append(f"  Bollinger: Upper ₹{ind['bb_upper']:.2f} | Mid ₹{ind['bb_mid']:.2f} | Lower ₹{ind['bb_lower']:.2f}" if ind["bb_upper"] else "  Bollinger: N/A")
+        lines.append(f"  Supertrend: {ind['supertrend']} (level ₹{ind['st_level']:.2f})" if ind["supertrend"] else "  Supertrend: N/A")
+        lines.append(fmt("VWAP", ind["vwap"]))
+        lines.append(fmt("EMA(20)", ind["ema_20"]))
+        lines.append(fmt("EMA(50)", ind["ema_50"]))
+        lines.append(fmt("EMA(200)", ind["ema_200"]))
+        lines.append(fmt("ATR(14)", ind["atr"]))
+        lines.append(f"  Volume: {ind['volume']:,.0f} (avg: {ind['avg_volume']:,.0f})")
+        if ind["volume"] > ind["avg_volume"] * 1.5: lines.append("    → VOLUME SPIKE")
+        lines.append(f"  Support: ₹{ind['support']:.2f} | Resistance: ₹{ind['resistance']:.2f}" if ind["support"] else "")
+        lines.append(f"  52W Range: ₹{ind['52w_low']:.2f} — ₹{ind['52w_high']:.2f}")
+        return "\n".join(lines), ind
+
+    def signal(self, symbol):
+        result = self.analyze(symbol)
+        if isinstance(result, str): return result
+        text, ind = result
+        conf, direction, reason = self._confidence(ind)
+        price = ind.get("price", 0)
+        atr = ind.get("atr") or 0
+
+        lines = [text, "", f"═══ Signal ═══",
+                 f"Direction: {direction} | Confidence: {conf:.0%} | Threshold: {HC_CONF_MIN:.0%}",
+                 f"Reasoning: {reason}"]
+
+        if conf >= HC_CONF_MIN and direction != "HOLD" and atr > 0:
+            sl = round(price - 2 * atr, 2) if direction == "BUY" else round(price + 2 * atr, 2)
+            tgt = round(price + 3 * atr, 2) if direction == "BUY" else round(price - 3 * atr, 2)
+            risk = abs(price - sl)
+            rr = abs(tgt - price) / risk if risk else 0
+            max_qty = int((HC_PAPER_CAPITAL * HC_MAX_POS_PCT / 100) / price) if price else 0
+            max_risk = round(risk * max_qty, 2)
+            lines += ["",
+                f"★ RECOMMENDATION: {direction} {symbol.upper()}",
+                f"  Entry:    ₹{price:.2f}",
+                f"  Stoploss: ₹{sl:.2f} ({'-' if direction == 'BUY' else '+'}{risk:.2f})",
+                f"  Target:   ₹{tgt:.2f} (R:R {rr:.1f})",
+                f"  Qty:      {max_qty} shares (max {HC_MAX_POS_PCT}% of ₹{HC_PAPER_CAPITAL:,.0f})",
+                f"  Max Risk: ₹{max_risk:,.2f}"]
+        elif conf < HC_CONF_MIN:
+            lines.append(f"\n⚠ Confidence {conf:.0%} below threshold {HC_CONF_MIN:.0%} — NO TRADE")
+        else:
+            lines.append("\n⚠ Indicators mixed — HOLD")
+        return "\n".join(lines)
+
+    def _confidence(self, ind):
+        buy, sell, total = 0, 0, 0
+        rsi = ind.get("rsi")
+        if rsi is not None:
+            if rsi < 30: buy += 2
+            elif rsi < 40: buy += 1
+            elif rsi > 70: sell += 2
+            elif rsi > 60: sell += 1
+            total += 2
+        mh = ind.get("macd_hist")
+        if mh is not None:
+            (buy if mh > 0 else sell).__class__  # just for clarity
+            if mh > 0: buy += 2
+            else: sell += 2
+            total += 2
+        p = ind.get("price", 0)
+        bu, bm, bl = ind.get("bb_upper"), ind.get("bb_mid"), ind.get("bb_lower")
+        if p and bl and bu:
+            if p <= bl: buy += 1.5
+            elif p >= bu: sell += 1.5
+            total += 1.5
+        st = ind.get("supertrend")
+        if st == "BUY": buy += 2
+        elif st == "SELL": sell += 2
+        if st: total += 2
+        e20, e50 = ind.get("ema_20"), ind.get("ema_50")
+        if e20 and e50:
+            if e20 > e50: buy += 1.5
+            else: sell += 1.5
+            total += 1.5
+        vw = ind.get("vwap")
+        if vw and p:
+            if p > vw: buy += 1
+            else: sell += 1
+            total += 1
+        v, av = ind.get("volume", 0), ind.get("avg_volume", 0)
+        if v and av and v > av * 1.5:
+            total += 0.5
+            if buy > sell: buy += 0.5
+            else: sell += 0.5
+        if total == 0: return 0, "HOLD", "Insufficient data"
+        bp, sp = buy / total, sell / total
+        if bp > sp and bp >= 0.4:
+            return round(bp, 2), "BUY", self._explain(ind, "BUY")
+        if sp > bp and sp >= 0.4:
+            return round(sp, 2), "SELL", self._explain(ind, "SELL")
+        return round(max(bp, sp), 2), "HOLD", "Indicators mixed — no clear signal"
+
+    def _explain(self, ind, d):
+        r = []
+        rsi = ind.get("rsi")
+        if rsi:
+            if rsi < 30: r.append(f"RSI oversold ({rsi:.0f})")
+            elif rsi > 70: r.append(f"RSI overbought ({rsi:.0f})")
+            elif d == "BUY" and rsi < 45: r.append(f"RSI low ({rsi:.0f})")
+            elif d == "SELL" and rsi > 55: r.append(f"RSI high ({rsi:.0f})")
+        st = ind.get("supertrend")
+        if st: r.append(f"Supertrend {st}")
+        mh = ind.get("macd_hist")
+        if mh: r.append(f"MACD {'bullish' if mh > 0 else 'bearish'}")
+        e20, e50 = ind.get("ema_20"), ind.get("ema_50")
+        if e20 and e50: r.append(f"EMA {'golden' if e20 > e50 else 'death'} cross")
+        vw, p = ind.get("vwap"), ind.get("price", 0)
+        if vw and p: r.append(f"Price {'above' if p > vw else 'below'} VWAP")
+        return "; ".join(r) or "Multiple confirming signals"
+
+    def screen(self, criteria=""):
+        criteria = criteria.lower().strip()
+        stocks = NIFTY_BANK if "bank" in criteria else NIFTY_50
+        quotes = self._fetch_batch(stocks)
+        if not quotes: return "Could not fetch market data"
+        results = []
+        for q in quotes:
+            sym = q.get("symbol", "?").replace(".NS", "")
+            price = q.get("regularMarketPrice", 0)
+            chg_pct = q.get("regularMarketChangePercent", 0)
+            vol = q.get("regularMarketVolume", 0)
+            avg_vol = q.get("averageDailyVolume10Day", 1)
+            d52h = q.get("fiftyTwoWeekHigh", 0)
+            d52l = q.get("fiftyTwoWeekLow", 0)
+            if not price: continue
+            # Filter
+            if "gainer" in criteria and chg_pct <= 0: continue
+            if "loser" in criteria and chg_pct >= 0: continue
+            if "volume" in criteria and vol < avg_vol * 1.5: continue
+            if "52" in criteria and "high" in criteria and price < d52h * 0.95: continue
+            if "52" in criteria and "low" in criteria and price > d52l * 1.05: continue
+            results.append((sym, price, chg_pct, vol, avg_vol, d52h, d52l))
+        results.sort(key=lambda x: abs(x[2]), reverse=True)
+        lines = [f"{'Symbol':<16} {'Price':>10} {'Chg%':>8} {'Volume':>14} {'VolRatio':>9} {'52W Range':>24}"]
+        for sym, p, ch, v, av, h52, l52 in results[:25]:
+            vr = v / av if av else 0
+            lines.append(f"{sym:<16} {p:>10.2f} {ch:>+7.2f}% {v:>14,.0f} {vr:>8.1f}x  ₹{l52:.0f}-₹{h52:.0f}")
+        if not results: lines.append("No stocks match criteria")
+        lines.append(f"\nScreened {len(results)} of {len(stocks)} | Filter: '{criteria or 'all'}'")
+        return "\n".join(lines)
+
+    def order(self, cmd):
+        parts = cmd.split("|")
+        if len(parts) < 3: return "Format: side|symbol|quantity[|stoploss][|target]"
+        side = parts[0].strip().upper()
+        symbol = parts[1].strip().upper()
+        try: qty = int(parts[2].strip())
+        except ValueError: return "Quantity must be a number"
+        sl = float(parts[3].strip()) if len(parts) > 3 and parts[3].strip() else None
+        tgt = float(parts[4].strip()) if len(parts) > 4 and parts[4].strip() else None
+        if side not in ("BUY", "SELL"): return "Side must be BUY or SELL"
+
+        # Fetch current price
+        data = self._fetch(symbol, period="5d")
+        if not data: return f"Cannot fetch price for {symbol}"
+        price = data["price"]
+        if not price: return f"No price available for {symbol}"
+
+        # Risk checks
+        risk_msg = self._risk_check(side, symbol, qty, price, sl)
+        if risk_msg: return f"⛔ RISK BLOCK: {risk_msg}"
+
+        # Mandatory stoploss warning
+        if not sl:
+            atr = _ta_atr(self._clean(data["high"]), self._clean(data["low"]), self._clean(data["close"]))
+            if atr:
+                sl = round(price - 2 * atr, 2) if side == "BUY" else round(price + 2 * atr, 2)
+
+        if HC_BROKER == "paper" or not HC_BROKER_KEY:
+            return self._paper_order(side, symbol, qty, price, sl, tgt)
+        return self._broker_order(side, symbol, qty, price, sl, tgt)
+
+    def _risk_check(self, side, symbol, qty, price, sl):
+        cost = price * qty
+        if cost > HC_PAPER_CAPITAL * HC_MAX_POS_PCT / 100:
+            return f"Position ₹{cost:,.0f} exceeds {HC_MAX_POS_PCT}% of capital (₹{HC_PAPER_CAPITAL * HC_MAX_POS_PCT / 100:,.0f})"
+        # Daily loss check
+        today = datetime.now().strftime("%Y-%m-%d")
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(pnl),0) FROM trades WHERE agent_id=? AND status='closed' AND closed_at LIKE ?",
+            (self.agent_id, f"{today}%")).fetchone()
+        daily_pnl = row[0] if row else 0
+        if daily_pnl <= -HC_DAILY_LOSS:
+            return f"Daily loss cap reached (₹{abs(daily_pnl):,.0f} lost today, limit ₹{HC_DAILY_LOSS:,.0f})"
+        return None
+
+    def _paper_order(self, side, symbol, qty, price, sl, tgt):
+        # Update portfolio
+        existing = self.conn.execute(
+            "SELECT id, quantity, avg_price, side FROM paper_portfolio WHERE agent_id=? AND symbol=?",
+            (self.agent_id, symbol)).fetchone()
+        if existing:
+            old_qty, old_avg, old_side = existing[1], existing[2], existing[3]
+            if old_side == side:
+                new_qty = old_qty + qty
+                new_avg = (old_avg * old_qty + price * qty) / new_qty
+                self.conn.execute(
+                    "UPDATE paper_portfolio SET quantity=?, avg_price=?, stoploss=?, target=?, updated_at=datetime('now') WHERE id=?",
+                    (new_qty, new_avg, sl, tgt, existing[0]))
+            else:
+                # Closing or reversing
+                if qty >= old_qty:
+                    pnl = (price - old_avg) * old_qty if old_side == "BUY" else (old_avg - price) * old_qty
+                    self.conn.execute("DELETE FROM paper_portfolio WHERE id=?", (existing[0],))
+                    self.conn.execute(
+                        "INSERT INTO trades (agent_id,symbol,side,quantity,price,stoploss,target,confidence,broker,status,pnl,reasoning,closed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+                        (self.agent_id, symbol, side, old_qty, price, sl, tgt, 0, "paper", "closed", round(pnl, 2), "Position closed"))
+                    self.conn.commit()
+                    return f"✅ CLOSED {old_side} {symbol} x{old_qty} @ ₹{price:.2f} | P&L: ₹{pnl:+,.2f}"
+                else:
+                    new_qty = old_qty - qty
+                    pnl = (price - old_avg) * qty if old_side == "BUY" else (old_avg - price) * qty
+                    self.conn.execute("UPDATE paper_portfolio SET quantity=?, updated_at=datetime('now') WHERE id=?", (new_qty, existing[0]))
+        else:
+            self.conn.execute(
+                "INSERT INTO paper_portfolio (agent_id,symbol,quantity,avg_price,stoploss,target,side) VALUES (?,?,?,?,?,?,?)",
+                (self.agent_id, symbol, qty, price, sl, tgt, side))
+        # Log trade
+        self.conn.execute(
+            "INSERT INTO trades (agent_id,symbol,side,quantity,price,stoploss,target,broker,reasoning) VALUES (?,?,?,?,?,?,?,?,?)",
+            (self.agent_id, symbol, side, qty, price, sl, tgt, "paper", "Paper trade"))
+        self.conn.commit()
+        sl_str = f"₹{sl:.2f}" if sl else "none"
+        tgt_str = f"₹{tgt:.2f}" if tgt else "none"
+        return f"✅ PAPER {side} {symbol} x{qty} @ ₹{price:.2f} | SL: {sl_str} | Target: {tgt_str}"
+
+    def _broker_order(self, side, symbol, qty, price, sl, tgt):
+        broker = HC_BROKER.lower()
+        if broker == "dhan" and "dhan" in self._brokers:
+            return self._dhan_order(side, symbol, qty, price, sl, tgt)
+        if broker == "angel" and "angel" in self._brokers:
+            return self._angel_order(side, symbol, qty, price, sl, tgt)
+        return f"Broker '{broker}' not configured or SDK not installed. Use paper trading."
+
+    def _dhan_order(self, side, symbol, qty, price, sl, tgt):
+        try:
+            dhan = self._brokers["dhan"]
+            client = dhan.dhanhq(HC_BROKER_KEY, HC_BROKER_SECRET)
+            resp = client.place_order(
+                security_id=symbol, exchange_segment="NSE_EQ",
+                transaction_type="BUY" if side == "BUY" else "SELL",
+                quantity=qty, order_type="MARKET", product_type="INTRADAY",
+                price=0)
+            oid = resp.get("data", {}).get("orderId", "?")
+            self.conn.execute(
+                "INSERT INTO trades (agent_id,symbol,side,quantity,price,stoploss,target,broker,order_id,reasoning) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (self.agent_id, symbol, side, qty, price, sl, tgt, "dhan", str(oid), "Live trade via Dhan"))
+            self.conn.commit()
+            return f"✅ LIVE {side} {symbol} x{qty} via Dhan | Order: {oid}"
+        except Exception as e:
+            return f"Dhan order failed: {e}"
+
+    def _angel_order(self, side, symbol, qty, price, sl, tgt):
+        try:
+            smartapi = self._brokers["angel"]
+            obj = smartapi.SmartConnect(api_key=HC_BROKER_KEY)
+            obj.generateSession(HC_BROKER_SECRET, HC_BROKER_TOTP)
+            params = {
+                "variety": "NORMAL", "tradingsymbol": symbol + "-EQ",
+                "symboltoken": "", "transactiontype": side,
+                "exchange": "NSE", "ordertype": "MARKET",
+                "producttype": "INTRADAY", "duration": "DAY", "quantity": str(qty)}
+            resp = obj.placeOrder(params)
+            self.conn.execute(
+                "INSERT INTO trades (agent_id,symbol,side,quantity,price,stoploss,target,broker,order_id,reasoning) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (self.agent_id, symbol, side, qty, price, sl, tgt, "angel", str(resp), "Live trade via Angel One"))
+            self.conn.commit()
+            return f"✅ LIVE {side} {symbol} x{qty} via Angel One | Order: {resp}"
+        except Exception as e:
+            return f"Angel One order failed: {e}"
+
+    def positions(self):
+        rows = self.conn.execute(
+            "SELECT symbol,quantity,avg_price,stoploss,target,side FROM paper_portfolio WHERE agent_id=?",
+            (self.agent_id,)).fetchall()
+        if not rows: return "No open positions"
+        lines = [f"{'Symbol':<12} {'Side':<6} {'Qty':>6} {'Avg':>10} {'SL':>10} {'Target':>10} {'P&L':>12}"]
+        total_pnl = 0
+        for sym, qty, avg, sl, tgt, side in rows:
+            data = self._fetch(sym, period="5d")
+            cur = data["price"] if data else avg
+            pnl = (cur - avg) * qty if side == "BUY" else (avg - cur) * qty
+            total_pnl += pnl
+            sl_s = f"₹{sl:.2f}" if sl else "—"
+            tgt_s = f"₹{tgt:.2f}" if tgt else "—"
+            lines.append(f"{sym:<12} {side:<6} {qty:>6} ₹{avg:>8.2f} {sl_s:>10} {tgt_s:>10} ₹{pnl:>+10.2f}")
+        lines.append(f"\nTotal P&L: ₹{total_pnl:+,.2f}")
+        return "\n".join(lines)
+
+    def close_position(self, symbol):
+        symbol = symbol.strip().upper()
+        row = self.conn.execute(
+            "SELECT id,quantity,avg_price,side FROM paper_portfolio WHERE agent_id=? AND symbol=?",
+            (self.agent_id, symbol)).fetchone()
+        if not row: return f"No open position for {symbol}"
+        _, qty, avg, side = row
+        close_side = "SELL" if side == "BUY" else "BUY"
+        return self.order(f"{close_side}|{symbol}|{qty}")
+
+    def trade_history(self, limit=20):
+        rows = self.conn.execute(
+            "SELECT symbol,side,quantity,price,stoploss,pnl,status,broker,created_at FROM trades WHERE agent_id=? ORDER BY id DESC LIMIT ?",
+            (self.agent_id, limit)).fetchall()
+        if not rows: return "No trade history"
+        lines = [f"{'Date':<20} {'Symbol':<10} {'Side':<5} {'Qty':>5} {'Price':>10} {'P&L':>10} {'Status':<10} {'Broker':<8}"]
+        for sym, side, qty, price, sl, pnl, status, broker, dt in rows:
+            lines.append(f"{dt:<20} {sym:<10} {side:<5} {qty:>5} ₹{price:>8.2f} ₹{pnl:>+8.2f} {status:<10} {broker:<8}")
+        return "\n".join(lines)
+
+    def watchlist_manage(self, cmd):
+        parts = cmd.strip().split("|")
+        action = parts[0].lower()
+        if action == "list":
+            rows = self.conn.execute("SELECT symbol,notes,added_at FROM watchlist WHERE agent_id=?", (self.agent_id,)).fetchall()
+            if not rows: return "Watchlist empty"
+            return "\n".join(f"  {s:<12} {n or '':<30} (added {d})" for s, n, d in rows)
+        if action == "add" and len(parts) >= 2:
+            sym = parts[1].strip().upper()
+            note = parts[2].strip() if len(parts) > 2 else ""
+            self.conn.execute("INSERT OR REPLACE INTO watchlist (agent_id,symbol,notes) VALUES (?,?,?)", (self.agent_id, sym, note))
+            self.conn.commit()
+            return f"Added {sym} to watchlist"
+        if action == "remove" and len(parts) >= 2:
+            sym = parts[1].strip().upper()
+            self.conn.execute("DELETE FROM watchlist WHERE agent_id=? AND symbol=?", (self.agent_id, sym))
+            self.conn.commit()
+            return f"Removed {sym} from watchlist"
+        return "Format: list | add|SYMBOL|notes | remove|SYMBOL"
+
+    def stoploss_check(self):
+        """Check all positions against their stop-losses. Called periodically."""
+        rows = self.conn.execute(
+            "SELECT symbol,quantity,avg_price,stoploss,side FROM paper_portfolio WHERE agent_id=? AND stoploss IS NOT NULL",
+            (self.agent_id,)).fetchall()
+        triggered = []
+        for sym, qty, avg, sl, side in rows:
+            data = self._fetch(sym, period="5d")
+            if not data: continue
+            price = data["price"]
+            if side == "BUY" and price <= sl:
+                result = self.close_position(sym)
+                triggered.append(f"⛔ SL HIT: {sym} @ ₹{price:.2f} (SL ₹{sl:.2f}) — {result}")
+            elif side == "SELL" and price >= sl:
+                result = self.close_position(sym)
+                triggered.append(f"⛔ SL HIT: {sym} @ ₹{price:.2f} (SL ₹{sl:.2f}) — {result}")
+        return "\n".join(triggered) if triggered else None
+
+    def status(self):
+        src = "yfinance" if self.has_yfinance else "Yahoo direct"
+        bkr = HC_BROKER if HC_BROKER != "paper" and HC_BROKER_KEY else "paper"
+        brokers = ", ".join(self._brokers.keys()) if self._brokers else "none"
+        return f"Data: {src} | Broker: {bkr} | SDKs: {brokers} | Capital: ₹{HC_PAPER_CAPITAL:,.0f}"
 
 
 # ═══ SYSTEM DETECTION ════════════════════════════════════════════════════════
@@ -919,7 +1578,7 @@ class ToolRegistry:
         return list(self._tools.keys())
 
 
-def build_tools(conn, memory, skills, scheduler):
+def build_tools(conn, memory, skills, scheduler, trading=None):
     tools = ToolRegistry()
 
     # ── Core tools ──
@@ -1111,6 +1770,21 @@ def build_tools(conn, memory, skills, scheduler):
 
     tools.register("voice_respond",   "Speak text aloud via TTS. Input: text to speak", tool_voice_respond)
     tools.register("set_voice_lang",  "Set TTS language. Input: language code (en/ta/ml/te/kn/hi)", tool_set_voice_lang)
+
+    # ── Trading tools ──
+
+    if trading:
+        tools.register("market_quote",    "Get live stock quote. Input: symbol (e.g. RELIANCE, TCS, INFY)", lambda s: trading.quote(s.strip()))
+        tools.register("market_history",  "Get OHLCV history. Input: symbol|days (e.g. RELIANCE|30)", lambda s: trading.history(*s.split("|")[:1], int(s.split("|")[1]) if "|" in s else 30))
+        tools.register("technical_analysis", "Full technical analysis with indicators. Input: symbol", lambda s: trading.signal(s.strip()))
+        tools.register("trade_signal",    "Generate BUY/SELL/HOLD signal with confidence. Input: symbol", lambda s: trading.signal(s.strip()))
+        tools.register("screener",        "Screen NSE stocks. Input: criteria (gainers/losers/volume/52w high/bank/all)", lambda s: trading.screen(s.strip()))
+        tools.register("place_order",     "Place trade (paper by default). Input: BUY|SYMBOL|QTY[|STOPLOSS][|TARGET]", lambda s: trading.order(s))
+        tools.register("portfolio",       "View open positions and P&L", lambda _: trading.positions())
+        tools.register("close_position",  "Close an open position. Input: symbol", lambda s: trading.close_position(s.strip()))
+        tools.register("trade_history",   "View past trades", lambda _: trading.trade_history())
+        tools.register("watchlist",       "Manage watchlist. Input: list | add|SYMBOL|notes | remove|SYMBOL", lambda s: trading.watchlist_manage(s))
+
     return tools
 
 
@@ -1154,7 +1828,8 @@ class AutonomousAgent:
         self.memory = Memory(conn, agent_id)
         self.skills = SkillEngine(conn, agent_id)
         self.scheduler = Scheduler(conn, agent_id)
-        self.tools = build_tools(conn, self.memory, self.skills, self.scheduler)
+        self.trading = TradingEngine(conn, agent_id) if TRADING_ENABLED != "off" else None
+        self.tools = build_tools(conn, self.memory, self.skills, self.scheduler, self.trading)
         self.rules = RuleEngine()
         self.chain = None
         self.role = config.get("role", "general")
@@ -1174,10 +1849,12 @@ class AutonomousAgent:
         print(f"[{self.agent_id}] Provider: {self.chain.active_name()}", flush=True)
         print(f"[{self.agent_id}] Chain: {' → '.join(self.chain.provider_names())}", flush=True)
         voice_status = self.voice.status() if self.voice and self.voice.available else "off"
+        trade_status = self.trading.status() if self.trading else "off"
         print(f"[{self.agent_id}] Tools: {len(self.tools.names())} | "
               f"Skills: {len(self.skills.list_all())} | "
               f"FTS: {'yes' if self.memory.has_fts else 'no'} | "
               f"Voice: {voice_status}", flush=True)
+        print(f"[{self.agent_id}] Trading: {trade_status}", flush=True)
 
         self.memory.remember("_boot", datetime.now().isoformat())
         self.memory.remember("_mode", mode)
@@ -1225,6 +1902,19 @@ class AutonomousAgent:
         if self.voice and self.voice.available:
             voice_hint = f"\nVOICE: {self.voice.status()}. Use voice_respond to speak answers aloud. Use set_voice_lang to switch language.\n"
 
+        trade_hint = ""
+        if self.trading:
+            trade_hint = f"""
+TRADING: {self.trading.status()}
+  - Use technical_analysis/trade_signal to analyze stocks before any recommendation
+  - NEVER recommend a trade unless confidence >= {HC_CONF_MIN:.0%} (multiple indicators must agree)
+  - ALWAYS include stoploss and target with every trade recommendation
+  - Use screener to find opportunities, market_quote for live prices
+  - Paper trading is default — real trades only with broker API configured
+  - Risk: max {HC_MAX_POS_PCT}% per position, daily loss cap ₹{HC_DAILY_LOSS:,.0f}
+  - Indian market (NSE): hours 9:15-15:30 IST, symbols like RELIANCE, TCS, INFY
+"""
+
         system = f"""You are {self.agent_id}, an autonomous AI agent in the HyperClaw system.
 Role: {self.role}
 
@@ -1236,7 +1926,7 @@ MEMORIES:
 
 LEARNED SKILLS:
 {skill_lines or '  (none yet)'}
-{voice_hint}
+{voice_hint}{trade_hint}
 Reply with one JSON object per step:
 {{"thought":"reasoning","action":"tool_name","action_input":"input"}}
 Use "finish" action when done. After complex multi-step tasks, consider using create_skill to save reusable skills."""
@@ -1342,6 +2032,12 @@ Use "finish" action when done. After complex multi-step tasks, consider using cr
             self.conn.execute("UPDATE message_queue SET status='pending',updated_at=datetime('now') WHERE id=?", (t["id"],))
 
         if stale or retryable: self.conn.commit()
+
+        # Check stop-losses on open positions
+        if self.trading:
+            sl_result = self.trading.stoploss_check()
+            if sl_result:
+                print(f"[{self.agent_id}] {sl_result}", flush=True)
 
 
 # ═══ MAIN LOOP ═══════════════════════════════════════════════════════════════

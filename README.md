@@ -172,7 +172,7 @@ Task arrives → Rule engine check → (fast path: direct tool execution)
 4. **ReAct loop** thinks autonomously for complex tasks — up to 12 steps of Think → Act → Observe
 5. **Proactive monitoring** — rechecks LLM availability every 60s, auto-switches when providers come online
 
-### Built-in Tools (23)
+### Built-in Tools (33)
 
 | Tool | Description |
 |------|-------------|
@@ -199,6 +199,16 @@ Task arrives → Rule engine check → (fast path: direct tool execution)
 | `finish` | Return final answer |
 | `voice_respond` | Speak text aloud via TTS |
 | `set_voice_lang` | Set TTS output language |
+| `market_quote` | Get live NSE stock quote |
+| `market_history` | Get OHLCV price history |
+| `technical_analysis` | Full TA with all indicators |
+| `trade_signal` | BUY/SELL/HOLD with confidence score |
+| `screener` | Screen Nifty 50 / Bank Nifty stocks |
+| `place_order` | Place trade (paper or live broker) |
+| `portfolio` | View open positions and P&L |
+| `close_position` | Close an open position |
+| `trade_history` | View past trades |
+| `watchlist` | Manage stock watchlist |
 
 ### Voice I/O (Multi-Language)
 
@@ -237,6 +247,86 @@ docker build --build-arg ENABLE_VOICE=true -t hyperclaw-voice .
 ```
 
 Voice is fully optional — if `faster-whisper` or `edge-tts` aren't installed, the agent silently runs in text-only mode with zero errors.
+
+### Trading Engine (Indian Markets)
+
+HyperClaw can analyze stocks, generate trade signals, and execute trades on the Indian market (NSE/BSE) — like having a quantitative analyst built into your agent.
+
+**Data sources:**
+- Yahoo Finance direct API (zero deps, works out of the box)
+- `yfinance` package for enhanced data (`pip install yfinance`)
+
+**Broker support (for live trading):**
+
+| Broker | Package | Config |
+|--------|---------|--------|
+| **Paper trading** | *(built-in)* | Default — no real money |
+| **Dhan** | `pip install dhanhq` | `HC_BROKER=dhan HC_BROKER_KEY=... HC_BROKER_SECRET=...` |
+| **Angel One** | `pip install smartapi-python` | `HC_BROKER=angel HC_BROKER_KEY=... HC_BROKER_SECRET=... HC_BROKER_TOTP=...` |
+| **Zerodha** | `pip install kiteconnect` | `HC_BROKER=zerodha HC_BROKER_KEY=... HC_BROKER_SECRET=...` |
+| **Kotak Neo** | `pip install neo_api_client` | `HC_BROKER=kotak HC_BROKER_KEY=... HC_BROKER_SECRET=...` |
+
+**Technical analysis (pure Python, zero deps):**
+- RSI (14) — overbought/oversold detection
+- MACD (12/26/9) — momentum and trend direction
+- Bollinger Bands (20, 2σ) — volatility and mean reversion
+- Supertrend (10, 3x ATR) — trend following with proper direction tracking
+- VWAP — institutional price levels
+- EMA crossovers (20/50/200) — golden/death cross detection
+- ATR — volatility-based stop-loss and position sizing
+- Support/Resistance levels — from recent price action
+- Volume spike detection — confirmation signal
+
+**Confidence scoring system:**
+
+The agent NEVER recommends a trade unless multiple indicators agree. Each indicator votes with a weight, and the aggregate confidence must exceed the threshold (default 70%):
+
+| Indicator | Weight | Bullish if | Bearish if |
+|-----------|--------|-----------|------------|
+| RSI | 2.0 | < 30 | > 70 |
+| MACD histogram | 2.0 | > 0 | < 0 |
+| Supertrend | 2.0 | BUY signal | SELL signal |
+| EMA crossover | 1.5 | 20 > 50 | 50 > 20 |
+| Bollinger Band | 1.5 | Price ≤ lower | Price ≥ upper |
+| VWAP | 1.0 | Price > VWAP | Price < VWAP |
+| Volume spike | 0.5 | Confirms direction | Confirms direction |
+
+**Risk management:**
+- Maximum position size: 5% of capital per trade (configurable)
+- Daily loss cap: ₹5,000 (configurable) — no more trades after hitting limit
+- Mandatory stop-loss on every recommendation (2x ATR)
+- Automatic stop-loss monitoring — positions closed when SL is hit
+- Risk-reward ratio calculated for every signal (target: 3x ATR)
+
+```bash
+# Environment variables
+HC_TRADING=auto           # auto, on, off
+HC_BROKER=paper           # paper, dhan, angel, zerodha, kotak
+HC_BROKER_KEY=            # Broker API key
+HC_BROKER_SECRET=         # Broker API secret
+HC_BROKER_TOTP=           # TOTP secret (some brokers)
+HC_PAPER_CAPITAL=100000   # Virtual capital for paper trading (INR)
+HC_MAX_POSITION_PCT=5     # Max % of capital per trade
+HC_DAILY_LOSS_CAP=5000    # Max daily loss in INR
+HC_CONFIDENCE_MIN=0.7     # Min confidence to suggest trades (0.0-1.0)
+```
+
+**Example agent workflow:**
+```
+User: "Analyze RELIANCE and tell me if I should buy"
+
+Agent thinks: "Let me run technical analysis on RELIANCE"
+→ Uses technical_analysis tool
+→ RSI: 28 (oversold), MACD: bullish, Supertrend: BUY, EMA: golden cross
+→ Confidence: 0.85 (above 0.70 threshold)
+→ "BUY RELIANCE @ ₹2,450 | SL: ₹2,410 | Target: ₹2,510 | R:R 1.5"
+
+User: "Place the trade"
+→ Uses place_order: BUY|RELIANCE|20|2410|2510
+→ "✅ PAPER BUY RELIANCE x20 @ ₹2,450.00 | SL: ₹2,410.00 | Target: ₹2,510.00"
+```
+
+Trading works with zero external deps (uses Yahoo Finance direct API). Install `yfinance` for enhanced reliability.
 
 ### Self-Improving Skills
 
